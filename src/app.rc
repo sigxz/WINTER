@@ -1,0 +1,44 @@
+#include <winver.h>
+
+// Application icon: the white Windows mark, all nine sizes from the source .ico.
+1 ICON "..\\assets\\winter.ico"
+
+// Application manifest, resource type 24 (RT_MANIFEST), id 1.
+// Embedded here rather than by the linker: the linker's manifest stage never
+// ran in this toolchain and silently dropped every setting but the exit level.
+1 24 "app.manifest"
+
+// Embedded third-party payloads, addressed by resource id from payload.cpp.
+// Extracted to <root>\tools on first use, verified by size.
+1 RCDATA "..\\assets\\aria2c.bin"
+2 RCDATA "..\\assets\\7zr.bin"
+3 RCDATA "..\\assets\\converter-7z.bin"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "WINTER"
+            VALUE "FileDescription", "WINTER - Download, Debloat, Deploy"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "WINTER"
+            VALUE "LegalCopyright", "sigxz"
+            VALUE "OriginalFilename", "WINTER.exe"
+            VALUE "ProductName", "WINTER"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

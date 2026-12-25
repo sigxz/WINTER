@@ -1,0 +1,653 @@
+#include "image/debloat.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <map>
+
+#include "core/log.h"
+#include "core/proc.h"
+#include "core/text.h"
+
+namespace winter::debloat {
+namespace {
+
+std::wstring DismExe() {
+    wchar_t buffer[MAX_PATH] = {};
+    if (GetSystemDirectoryW(buffer, MAX_PATH) == 0) return L"C:\\Windows\\system32\\Dism.exe";
+    return std::wstring(buffer) + L"\\Dism.exe";
+}
+
+// /English keeps the field names stable whatever the machine's UI language is,
+// so the parser below never has to know a translation.
+proc::Result RunDism(const std::vector<std::wstring>& args) {
+    std::vector<std::wstring> full = {L"/English"};
+    full.insert(full.end(), args.begin(), args.end());
+    return proc::Run(DismExe(), full, std::wstring(), true);
+}
+
+std::string Trim(const std::string& s) {
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
+    return s.substr(a, b - a);
+}
+
+std::vector<std::string> Lines(const std::string& text) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : text) {
+        if (c == '\n') {
+            out.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+std::string Lower(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return s;
+}
+
+bool Contains(const std::string& hay, const char* needle) {
+    return Lower(hay).find(Lower(needle)) != std::string::npos;
+}
+
+bool Begins(const std::string& hay, const char* needle) {
+    return Lower(hay).rfind(Lower(needle), 0) == 0;
+}
+
+bool AnyBegins(const std::string& hay, const char* const* names, size_t count) {
+    const std::string lower = Lower(hay);
+    for (size_t i = 0; i < count; ++i) {
+        if (lower.rfind(Lower(names[i]), 0) == 0) return true;
+    }
+    return false;
+}
+
+bool AnyContains(const std::string& hay, const char* const* names, size_t count) {
+    const std::string lower = Lower(hay);
+    for (size_t i = 0; i < count; ++i) {
+        if (lower.find(Lower(names[i])) != std::string::npos) return true;
+    }
+    return false;
+}
+
+template <size_t N>
+bool AnyBegins(const std::string& hay, const char* const (&names)[N]) {
+    return AnyBegins(hay, names, N);
+}
+
+template <size_t N>
+bool AnyContains(const std::string& hay, const char* const (&names)[N]) {
+    return AnyContains(hay, names, N);
+}
+
+// "Microsoft.WindowsCalculator_8wekyb3d8bbwe" -> "microsoft.windowscalculator".
+// The publisher hash is what makes the same app appear as two packages when a
+// version is staged, so comparisons ignore everything from the first underscore.
+std::string AppStem(const std::string& packageName) {
+    std::string stem = Lower(packageName);
+    const size_t underscore = stem.find('_');
+    if (underscore != std::string::npos) stem = stem.substr(0, underscore);
+    return stem;
+}
+
+// ------------------------------ app rules ------------------------------
+
+// Consumer content nobody depends on: the game shells, the feed apps, the
+// third-party trials and the "help us improve Windows" tooling.
+const char* const kSafeBloatApps[] = {
+    "microsoft.xbox",
+    "microsoft.gamingapp",
+    "microsoft.microsoftsolitairecollection",
+    "microsoft.bingnews",
+    "microsoft.bingweather",
+    "microsoft.bingfinance",
+    "microsoft.bingsports",
+    "microsoft.gethelp",
+    "microsoft.getstarted",
+    "microsoft.windowsfeedbackhub",
+    "microsoft.zunemusic",
+    "microsoft.zunevideo",
+    "microsoft.windowscamera",
+    "microsoft.windowscommunicationsapps",
+    "microsoft.microsoftofficehub",
+    "microsoft.skypeapp",
+    "microsoft.yourphone",
+    "microsoft.microsoftpeople",
+    "microsoft.windowsmaps",
+    "microsoft.mixedreality.portal",
+    "microsoft.549981c3f5f10",
+    "microsoft.todos",
+    "microsoft.windowsalarms",
+    "microsoft.windowssoundrecorder",
+    "microsoft.microsoft3dviewer",
+    "microsoft.windowsholographic",
+    "microsoft.screensketch",
+    "microsoft.ppiprojection",
+    "microsoft.windows.devhome",
+    "microsoft.spotifyab",
+    "microsoft.netflix",
+    "microsoft.tiktok",
+    "microsoft.facebook",
+    "microsoft.instagram",
+    "microsoft.whatsapp",
+    "microsoft.disney",
+    "microsoft.linkedinforwindows",
+    "clipchamp",
+    "microsoft.office",
+    "microsoft.screensketchapp",
+};
+
+// The floor: the shell and the plumbing Windows cannot start without. Only
+// this survives the widest tier, so it has to stay genuinely minimal.
+const char* const kCoreApps[] = {
+    "microsoft.windows.shell",
+    "microsoft.windows.core",
+    "microsoft.windows.shell.experience",
+    "microsoft.windows.start",
+    "microsoft.windows.search",
+    "microsoft.windowsexplorer",
+    "microsoft.windows.immersivecontrolpanel",
+    "microsoft.accountscontrol",
+    "microsoft.aad.brokerplugin",
+    "microsoft.creddialoghost",
+    "microsoft.windows.cbspackage",
+    "microsoft.windows.client",
+};
+
+// Shared runtimes. Removing one breaks every app built on it, so no tier ever
+// touches them even though they are technically provisioned packages.
+const char* const kRuntimeApps[] = {
+    "microsoft.vclibs",
+    "microsoft.net.native",
+    "microsoft.netframework",
+    "microsoft.ui.xaml",
+    "microsoft.services.store",
+    "microsoft.windowsappruntime",
+    "microsoft.directx",
+    "microsoft.hedghehog",
+    "microsoft.services",
+    "microsoft.windows.ui",
+};
+
+// ---------------------------- package rules ----------------------------
+
+// Packages that are pure legacy or optional payload, safe to drop by default.
+const char* const kSafeBloatPackages[] = {
+    "microsoft-windows-internetexplorer-optional",
+    "microsoft-windows-internetexplorer",
+    "microsoft-windows-quickassist",
+    "microsoft-windows-stepsrecorder",
+    "microsoft-windows-wordpad",
+    "microsoft-windows-notepad",
+    "microsoft-windows-paint",
+    "microsoft-windows-wmplayer",
+    "microsoft-windows-mediaplayer",
+    "microsoft-windows-openssh",
+    "microsoft-windows-telnet",
+    "microsoft-windows-tftp",
+    "microsoft-windows-msmq",
+    "microsoft-windows-workfolders",
+    "microsoft-windows-printing-xps",
+    "microsoft-windows-xps",
+    "microsoft-windows-smb1",
+    "microsoft-windows-powershell-ise",
+    "microsoft-windows-hello-face",
+    "microsoft-windows-mixedreality",
+    "microsoft-windows-holographic",
+    "microsoft-windows-senseclient",
+    "microsoft-windows-copilot",
+    "microsoft-windows-ai",
+};
+
+// Never removed by a tier. Servicing stack, CBS, the component store and the
+// shell core are what DISM refuses anyway, and what an image needs to boot.
+const char* const kCorePackages[] = {
+    "microsoft-windows-foundation",
+    "microsoft-windows-servicingstack",
+    "microsoft-windows-cbs",
+    "microsoft-windows-sxs",
+    "microsoft-windows-shell-core",
+    "microsoft-windows-client-features",
+    "microsoft-windows-client-foundation",
+    "microsoft-windows-ntfs",
+    "microsoft-windows-ntoskrnl",
+    "microsoft-windows-drivers",
+    "microsoft-windows-wow64",
+    "microsoft-windows-setup",
+    "microsoft-windows-winpe",
+    "microsoft-windows-bootenvironment",
+    "microsoft-windows-embedded-experience",
+    "microsoft-windows-languag",
+    "microsoft-windows-international",
+    "microsoft-windows-fonts",
+    "microsoft-windows-default-apps",
+    "microsoft-windows-securestartup",
+    "microsoft-windows-bitlocker",
+};
+
+// Security and servicing: tier 2 keeps these, tier 1 keeps them too because
+// removing them either breaks updates or weakens the image.
+const char* const kSecurityPackages[] = {
+    "microsoft-windows-defender",
+    "microsoft-windows-sense",
+    "microsoft-windows-secureboot",
+    "microsoft-windows-tpm",
+    "microsoft-windows-cryptography",
+    "microsoft-windows-windowsupdate",
+    "microsoft-windows-dism",
+    "microsoft-windows-appx",
+    "microsoft-windows-rollupfix",
+    "microsoft-windows-cumulative",
+    "microsoft-windows-ssu",
+    "microsoft-windows-netfx",
+    "microsoft-windows-nuget",
+};
+
+// ---------------------------- feature rules ----------------------------
+
+// Optional capabilities most people never enable.
+const char* const kSafeBloatFeatures[] = {
+    "workfolders-client",
+    "printing-xpsdocumentservices",
+    "microsoftwindowspowershell-ise",
+    "internet-explorer-optional",
+    "msmq",
+    "smb1protocol",
+    "telnetclient",
+    "tftpclient",
+    "windowsserverbackup",
+    "openssh-client",
+    "smbdirect",
+    "printing-printtoserver",
+    "servicesfornfs",
+    "internet-printing",
+    "handwritingrecognition",
+    "mathrecognizer",
+    "wallpapers",
+    "sounds",
+    "ocr",
+    "wpf-assemblies",
+    "workfolders",
+    "containers",
+    "microsoft-defender-application-guard",
+    "hyper-v",
+    "vmhost",
+    "windowssubsystemforlinux",
+    "microsoft-windows-subsystem-linux",
+    "sandbox",
+    "containers-dism",
+    "client-devices-shared",
+    "iis",
+    "msmq-services",
+    "faxservice",
+};
+
+// Features that break login, networking or servicing if removed.
+const char* const kCoreFeatures[] = {
+    "netfx3",
+    "netfx4",
+    "netfx-4",
+    "mediaplayback",
+    "directplay",
+    "printing-foundation",
+    "printing-printservice",
+    "server-media-foundation",
+    "internet-explorer-optional-amd64",
+    "microsoft-windows-defender",
+    "smb1protocol-server",
+    "windowsidentityfoundation",
+    "workfolders-client-server",
+};
+
+bool IsAppCore(const std::string& stem) {
+    return AnyBegins(stem, kRuntimeApps) || AnyBegins(stem, kCoreApps);
+}
+
+}  // namespace
+
+// ------------------------------- labels -------------------------------
+
+const wchar_t* CategoryName(Category category) {
+    switch (category) {
+        case Category::Packages: return L"Packages";
+        case Category::Features: return L"Features";
+        case Category::Apps:
+        default: return L"Apps";
+    }
+}
+
+const wchar_t* TierName(Category category, Tier tier) {
+    switch (category) {
+        case Category::Apps:
+            switch (tier) {
+                case Tier::One: return L"Safe debloat";
+                case Tier::Two: return L"Remove everything except security";
+                case Tier::Three: return L"Remove everything";
+                case Tier::Four:
+                default: return L"Custom";
+            }
+        case Category::Packages:
+            switch (tier) {
+                case Tier::One: return L"Safe packages";
+                case Tier::Two: return L"Remove everything except security";
+                case Tier::Three: return L"Remove everything";
+                case Tier::Four:
+                default: return L"Custom";
+            }
+        case Category::Features:
+        default:
+            switch (tier) {
+                case Tier::One: return L"Safe features";
+                case Tier::Two: return L"Remove everything except security";
+                case Tier::Three: return L"Remove everything";
+                case Tier::Four:
+                default: return L"Custom";
+            }
+    }
+}
+
+const wchar_t* TierDetail(Category category, Tier tier) {
+    switch (category) {
+        case Category::Apps:
+            switch (tier) {
+                case Tier::One:
+                    return L"Games, feeds, trials and feedback tools. The shell stays.";
+                case Tier::Two:
+                    return L"Every app except the security ones. Store and Notepad go too.";
+                case Tier::Three:
+                    return L"Every app except the bare shell and runtimes Windows needs to boot.";
+                case Tier::Four:
+                default:
+                    return L"You pick from the full list, one line per app.";
+            }
+        case Category::Packages:
+            switch (tier) {
+                case Tier::One:
+                    return L"Legacy and optional payload only: IE, Media Player, XPS.";
+                case Tier::Two:
+                    return L"Every package DISM allows, apart from servicing, security and language.";
+                case Tier::Three:
+                    return L"Every package DISM allows, apart from the bare core Windows needs to boot.";
+                case Tier::Four:
+                default:
+                    return L"You pick from the full package list.";
+            }
+        case Category::Features:
+        default:
+            switch (tier) {
+                case Tier::One:
+                    return L"Legacy services and add-ons most installs never use.";
+                case Tier::Two:
+                    return L"Every feature DISM allows, apart from the core ones.";
+                case Tier::Three:
+                    return L"Every feature DISM allows, apart from the bare core Windows needs to boot.";
+                case Tier::Four:
+                default:
+                    return L"You pick from the full feature list.";
+            }
+    }
+}
+
+// ------------------------------ inventory ------------------------------
+
+bool Inventory(Category category, const std::wstring& mountDir, std::vector<Item>& out,
+               std::string& error) {
+    out.clear();
+
+    std::vector<std::wstring> args = {L"/Image:" + mountDir};
+    switch (category) {
+        case Category::Apps:
+            args.push_back(L"/Get-ProvisionedAppxPackages");
+            break;
+        case Category::Packages:
+            args.push_back(L"/Get-Packages");
+            break;
+        case Category::Features:
+            args.push_back(L"/Get-Features");
+            break;
+    }
+    args.push_back(L"/Format:List");
+
+    const proc::Result result = RunDism(args);
+    if (result.exitCode != 0) {
+        error = text::Narrow(proc::ErrorTail(result.stdoutText + result.stderrText, 8));
+        if (error.empty()) error = "DISM could not read the image";
+        log::Step(L"debloat: inventory", result.exitCode, text::Widen(error));
+        return false;
+    }
+
+    // /Format:List emits one "Key : Value" pair per line and a blank line between
+    // records, which is enough to rebuild each record without depending on the
+    // table formatter's column widths.
+    std::map<std::string, std::string> record;
+    auto flush = [&]() {
+        if (record.empty()) return;
+        Item item;
+        bool usable = false;
+
+        switch (category) {
+            case Category::Apps: {
+                const auto name = record.find("PackageName");
+                if (name != record.end() && !name->second.empty()) {
+                    item.id = text::Widen(name->second);
+                    const std::string stem = AppStem(name->second);
+                    item.label = text::Widen(stem);
+                    item.core = IsAppCore(stem);
+                    item.safeBloat = AnyBegins(stem, kSafeBloatApps);
+                    item.security = Contains(stem, "sechealth") || Contains(stem, "defender");
+                    usable = true;
+                }
+            } break;
+
+            case Category::Packages: {
+                const auto identity = record.find("Package Identity");
+                if (identity != record.end() && !identity->second.empty()) {
+                    const std::string& name = identity->second;
+                    item.id = text::Widen(name);
+                    item.label = text::Widen(name);
+                    std::string note;
+                    const auto state = record.find("State");
+                    if (state != record.end()) note = state->second;
+                    const auto kind = record.find("Release Type");
+                    if (kind != record.end()) {
+                        if (!note.empty()) note += "  ";
+                        note += kind->second;
+                    }
+                    item.note = text::Widen(note);
+
+                    const bool foundational = Contains(note, "Foundational") ||
+                                              Contains(note, "Language Pack");
+                    item.core = foundational || AnyBegins(name, kCorePackages);
+                    item.security = AnyContains(name, kSecurityPackages);
+                    item.safeBloat = AnyBegins(name, kSafeBloatPackages);
+                    usable = !foundational;
+                }
+            } break;
+
+            case Category::Features: {
+                const auto name = record.find("Feature Name");
+                if (name != record.end() && !name->second.empty()) {
+                    item.id = text::Widen(name->second);
+                    item.label = text::Widen(name->second);
+                    const auto state = record.find("State");
+                    const std::string stateText = state == record.end() ? std::string("Unknown")
+                                                                       : state->second;
+                    item.note = text::Widen(stateText);
+                    item.core = AnyBegins(name->second, kCoreFeatures);
+                    item.safeBloat = AnyBegins(name->second, kSafeBloatFeatures);
+                    // A feature already disabled has nothing to act on.
+                    usable = !Contains(stateText, "Disabled");
+                }
+            } break;
+        }
+
+        if (usable && !item.id.empty()) out.push_back(std::move(item));
+        record.clear();
+    };
+
+    for (const std::string& line : Lines(result.stdoutText)) {
+        const std::string trimmed = Trim(line);
+        if (trimmed.empty()) {
+            flush();
+            continue;
+        }
+        const size_t colon = trimmed.find(':');
+        if (colon == std::string::npos) continue;
+        record[Trim(trimmed.substr(0, colon))] = Trim(trimmed.substr(colon + 1));
+    }
+    flush();
+
+    std::sort(out.begin(), out.end(), [](const Item& a, const Item& b) {
+        return Lower(text::Narrow(a.label)) < Lower(text::Narrow(b.label));
+    });
+
+    log::Info(text::Format(L"debloat: inventory %s = %d items", CategoryName(category),
+                           (int)out.size()));
+    return true;
+}
+
+// -------------------------------- plan --------------------------------
+
+std::vector<Item> Plan(Category category, Tier tier, const std::vector<Item>& present) {
+    std::vector<Item> out;
+    for (const Item& item : present) {
+        if (item.core) continue;
+
+        bool take = false;
+        switch (category) {
+            case Category::Apps:
+            case Category::Packages:
+                // The ladder widens with each tier: known consumer payload,
+                // then everything but security, then everything but the core.
+                // `core` items were already skipped above, so tier 3 is the
+                // widest net a rule may cast.
+                switch (tier) {
+                    case Tier::One: take = item.safeBloat; break;
+                    case Tier::Two: take = !item.security; break;
+                    case Tier::Three: take = true; break;
+                    case Tier::Four:
+                    default: take = false; break;  // custom: the user picks
+                }
+                break;
+            case Category::Features:
+                switch (tier) {
+                    case Tier::One: take = item.safeBloat; break;
+                    case Tier::Two: take = !item.security; break;
+                    case Tier::Three: take = true; break;
+                    case Tier::Four:
+                    default: take = false; break;
+                }
+                break;
+        }
+        if (take) out.push_back(item);
+    }
+    return out;
+}
+
+// ----------------------------- selection -----------------------------
+
+bool ParseSelection(const std::wstring& raw, size_t count, std::vector<size_t>& out,
+                    std::wstring& error) {
+    out.clear();
+    const std::wstring text = text::Trim(raw);
+    if (text.empty()) {
+        error = L"Nothing was typed.";
+        return false;
+    }
+
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && (text[i] == L' ' || text[i] == L',')) ++i;
+        if (i >= text.size()) break;
+
+        long long lo = 0;
+        bool digits = false;
+        while (i < text.size() && text[i] >= L'0' && text[i] <= L'9') {
+            lo = lo * 10 + (text[i] - L'0');
+            ++i;
+            digits = true;
+        }
+        if (!digits) {
+            error = L"Use numbers separated by commas, or a range such as 3-7.";
+            return false;
+        }
+
+        long long hi = lo;
+        if (i < text.size() && text[i] == L'-') {
+            ++i;
+            hi = 0;
+            bool hiDigits = false;
+            while (i < text.size() && text[i] >= L'0' && text[i] <= L'9') {
+                hi = hi * 10 + (text[i] - L'0');
+                ++i;
+                hiDigits = true;
+            }
+            if (!hiDigits) {
+                error = L"A range needs a number after the dash, as in 3-7.";
+                return false;
+            }
+        }
+
+        if (lo < 1 || hi < lo || (size_t)lo > count || (size_t)hi > count) {
+            error = text::Format(L"Pick numbers between 1 and %d.", (int)count);
+            return false;
+        }
+        for (long long n = lo; n <= hi; ++n) {
+            const size_t index = (size_t)n - 1;
+            if (std::find(out.begin(), out.end(), index) == out.end()) out.push_back(index);
+        }
+        while (i < text.size() && text[i] == L' ') ++i;
+    }
+
+    if (out.empty()) {
+        error = L"Nothing was selected.";
+        return false;
+    }
+    return true;
+}
+
+// ------------------------------- removal -------------------------------
+
+bool Apply(Category category, const std::wstring& mountDir, const Item& item, std::string& error) {
+    std::vector<std::wstring> args = {L"/Image:" + mountDir};
+    switch (category) {
+        case Category::Apps:
+            // Provisioned removal is what stops the app coming back for every
+            // new profile; removing it from the mounted image's own users is a
+            // separate step Windows does at first logon.
+            args.push_back(L"/Remove-ProvisionedAppxPackage");
+            args.push_back(L"/PackageName:" + item.id);
+            break;
+        case Category::Packages:
+            args.push_back(L"/Remove-Package");
+            args.push_back(L"/PackageName:" + item.id);
+            break;
+        case Category::Features:
+            args.push_back(L"/Disable-Feature");
+            args.push_back(L"/FeatureName:" + item.id);
+            args.push_back(L"/Remove");
+            break;
+    }
+
+    const proc::Result result = RunDism(args);
+    if (result.exitCode != 0) {
+        std::string tail = text::Narrow(proc::ErrorTail(result.stdoutText + result.stderrText, 6));
+        error = tail.empty() ? "DISM reported no message" : tail;
+        log::Step(L"debloat: " + item.id, result.exitCode, text::Widen(error));
+        return false;
+    }
+    log::Step(L"debloat: " + item.id, 0, L"");
+    return true;
+}
+
+}  // namespace winter::debloat

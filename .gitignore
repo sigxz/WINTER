@@ -1,0 +1,32 @@
+# Build output: objects, intermediates, the linked exe and finished ISOs.
+build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.res
+
+# Media and images: far too large for git, and always regenerable.
+*.iso
+*.wim
+*.esd
+*.swm
+*.vhd
+*.vhdx
+
+# Runtime workspace copies, if anyone ever points them at the repo.
+tools/
+output/
+mount/
+uup/
+logs/
+*.log
+
+# Visual Studio state.
+.vs/
+*.user
+*.suo
+*.sdf
+*.VC.db
+ipch/

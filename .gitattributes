@@ -1,0 +1,16 @@
+# Text keeps LF in the repository on every platform.
+* text=auto eol=lf
+
+# Source and docs are text.
+*.md text
+*.rc text
+*.h text
+*.cpp text
+*.vcxproj text
+*.manifest text
+.gitignore text
+.gitattributes text
+
+# Embedded payloads and the icon are binary: never diff, never convert.
+*.bin binary
+*.ico binary
