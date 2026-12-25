@@ -34,17 +34,22 @@ const long long kMinStick = 8LL * 1024 * 1024 * 1024;
 // Every physical disk, with `problem` filled for anything unusable.
 bool ListDisks(std::vector<Disk>& out, std::string& error);
 
-// How the stick will be laid out. Chosen from the media, never asked.
+// How the stick boots. Asked on the confirm screen, because the machine
+// doing the install decides this and the media cannot know it.
+//
+// Both layouts are FAT32: firmware reads FAT32 directly, and an image above
+// the 4 GiB file limit is split into .swm parts, which setup reads as if it
+// were one file. NTFS is never needed, so it is not offered.
 enum class Layout {
-    Fat32Mbr,   // default: boots BIOS and UEFI, 4 GiB per file
-    NtfsGpt,    // install image above the FAT32 limit
+    Mbr,      // MBR table, one active FAT32 partition: BIOS boot
+    UefiGpt,  // GPT table, one FAT32 partition: UEFI boot
 };
 
 // What a media tree implies, decided before any disk is touched.
 struct Plan {
     bool ok = false;
     std::string error;
-    Layout layout = Layout::Fat32Mbr;
+    Layout layout = Layout::Mbr;
     long long need = 0;          // bytes the tree occupies, plus overhead
     std::wstring media;          // the tree being written
     std::wstring label;          // volume label
@@ -52,9 +57,9 @@ struct Plan {
     bool needsSplit = false;     // an install image still has to be split
 
     // Set when the user has already approved this layout on the plan screen.
-    // It then survives Prepare untouched: a staged image that would imply a
-    // different filesystem is split for FAT32 or kept whole for NTFS, never
-    // the other way round.
+    // It then survives Prepare untouched: an image above the FAT32 limit is
+    // split into parts whatever the boot mode, because both layouts are
+    // FAT32 and neither can hold a 4 GiB file.
     bool layoutPinned = false;
 };
 
@@ -83,7 +88,11 @@ struct Progress {
 // The disk is re-checked here (still USB, still not the system disk, same model
 // and size as when the user confirmed it) so a stick unplugged and swapped for
 // another one cannot be erased in its place.
-bool Write(const Disk& disk, const Plan& plan, const Progress& progress, std::string& error);
+//
+// The report string receives what was verified on the stick after the copy,
+// so the screen prints the measured result rather than the intended one.
+bool Write(const Disk& disk, const Plan& plan, const Progress& progress, std::string& error,
+           std::wstring& report);
 
 // Staging tree the screens build before writing, so cleanup can remove it.
 std::wstring StagingDir();

@@ -145,31 +145,71 @@ std::wstring Bar(double ratio) {
 
 void DrawProgressLine(const std::wstring& text) { Emit("\r\x1b[2K" + text::Narrow(text)); }
 
+// Usable width of the console window, in characters. Re-read on every draw, so
+// a window that grows or shrinks mid-run is followed instead of guessed at once.
+size_t ConsoleWidth() {
+    CONSOLE_SCREEN_BUFFER_INFO info = {};
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        const int width = (int)info.srWindow.Right - (int)info.srWindow.Left + 1;
+        // A narrow window would otherwise elide the label down to nothing.
+        if (width >= 40) return (size_t)width;
+    }
+    return 80;
+}
+
+// Shortens in the middle, keeping both ends of a package name: the family and
+// the architecture stand at the front, the build and language at the back, and a
+// tail-only cut hides exactly the part that tells two variants apart.
+std::wstring ElideMiddle(const std::wstring& value, size_t room) {
+    if (room == 0) return std::wstring();
+    if (value.size() <= room) return value;
+    if (room <= 3) return value.substr(0, room);
+
+    const std::wstring mark = L"...";
+    const size_t keep = room - mark.size();
+    const size_t head = (keep + 1) / 2;
+    const size_t tail = keep - head;
+    return value.substr(0, head) + mark + value.substr(value.size() - tail);
+}
+
+// One row, always. The prefix is the bar and the counters and is never cut; only
+// the label gives way. A line wider than the window wraps, and every wrapped line
+// leaves a stale copy behind that the next redraw cannot clear.
+void DrawProgressWithLabel(const std::wstring& prefix, const std::wstring& label) {
+    const size_t width = ConsoleWidth();
+    const size_t used = prefix.size();
+    // One column is left free so a full row does not trigger an automatic wrap.
+    const size_t room = width > used + 1 ? width - used - 1 : 0;
+    DrawProgressLine(prefix + ElideMiddle(label, room));
+}
+
 }  // namespace
 
 void Progress(long long done, long long total, const std::wstring& label) {
     if (total <= 0) {
-        DrawProgressLine(text::Format(L"  %s  %s", text::HumanBytes(done).c_str(), label.c_str()));
+        DrawProgressWithLabel(text::Format(L"  %s  ", text::HumanBytes(done).c_str()), label);
         return;
     }
 
     const double ratio = (double)done / (double)total;
-    DrawProgressLine(text::Format(L"  [%s] %5.1f%%  %s / %s  %s", Bar(ratio).c_str(),
-                                  ratio * 100.0, text::HumanBytes(done).c_str(),
-                                  text::HumanBytes(total).c_str(), label.c_str()));
+    DrawProgressWithLabel(text::Format(L"  [%s] %5.1f%%  %s / %s  ", Bar(ratio).c_str(),
+                                       ratio * 100.0, text::HumanBytes(done).c_str(),
+                                       text::HumanBytes(total).c_str()),
+                          label);
 }
 
 // Same line, rendered in items. Passing counts through the byte formatter is
 // how a 142 item debloat run used to read "1 B / 128 B".
 void ProgressCount(long long done, long long total, const std::wstring& label) {
     if (total <= 0) {
-        DrawProgressLine(text::Format(L"  0 / 0 items  %s", label.c_str()));
+        DrawProgressWithLabel(L"  0 / 0 items  ", label);
         return;
     }
 
     const double ratio = (double)done / (double)total;
-    DrawProgressLine(text::Format(L"  [%s] %5.1f%%  %lld / %lld items  %s", Bar(ratio).c_str(),
-                                  ratio * 100.0, done, total, label.c_str()));
+    DrawProgressWithLabel(text::Format(L"  [%s] %5.1f%%  %lld / %lld items  ", Bar(ratio).c_str(),
+                                       ratio * 100.0, done, total),
+                          label);
 }
 
 void ProgressDone() { Emit("\r\x1b[2K"); }
@@ -192,28 +232,31 @@ std::wstring ElapsedClock() {
 }  // namespace
 
 void PhaseLine(const std::wstring& text) {
-    DrawProgressLine(text::Format(L"  %s  %s", ElapsedClock().c_str(), text.c_str()));
+    DrawProgressWithLabel(text::Format(L"  %s  ", ElapsedClock().c_str()), text);
 }
 
 void PhaseProgress(long long done, long long total, const std::wstring& text) {
     // The long DISM passes have no meaningful total, so the number alone is the
     // honest form: it still moves, which is the point of showing it.
     if (total <= 0) {
-        DrawProgressLine(text::Format(L"  %s  %s  %s", ElapsedClock().c_str(),
-                                      text::HumanBytes(done).c_str(), text.c_str()));
+        DrawProgressWithLabel(text::Format(L"  %s  %s  ", ElapsedClock().c_str(),
+                                           text::HumanBytes(done).c_str()),
+                              text);
         return;
     }
 
     const double ratio = (double)done / (double)total;
     if (ratio < 0.0 || ratio > 1.0) {
-        DrawProgressLine(text::Format(L"  %s  %s  %s", ElapsedClock().c_str(),
-                                      text::HumanBytes(done).c_str(), text.c_str()));
+        DrawProgressWithLabel(text::Format(L"  %s  %s  ", ElapsedClock().c_str(),
+                                           text::HumanBytes(done).c_str()),
+                              text);
         return;
     }
-    DrawProgressLine(text::Format(L"  %s  [%s] %5.1f%%  %s / %s  %s", ElapsedClock().c_str(),
-                                  Bar(ratio).c_str(), ratio * 100.0,
-                                  text::HumanBytes(done).c_str(),
-                                  text::HumanBytes(total).c_str(), text.c_str()));
+    DrawProgressWithLabel(text::Format(L"  %s  [%s] %5.1f%%  %s / %s  ",
+                                       ElapsedClock().c_str(), Bar(ratio).c_str(),
+                                       ratio * 100.0, text::HumanBytes(done).c_str(),
+                                       text::HumanBytes(total).c_str()),
+                          text);
 }
 
 void PhaseDone() {
@@ -324,7 +367,11 @@ bool ReadInt(int& value, int lo, int hi, const std::wstring& prompt) {
 }
 
 bool Confirm(const std::wstring& question) {
-    const std::wstring answer = ReadLine(L"  " + question + L" Type yes to continue: ");
+    // The question sits on its own row and the typed prompt on the next one:
+    // targets such as a long image path plus an index number are wider than a
+    // console row, and gluing the prompt to them wrapped the line mid-sentence.
+    Line(L"  " + question);
+    const std::wstring answer = ReadLine(L"  Type yes to continue: ");
     return text::IEquals(text::Narrow(text::Trim(answer)), "yes");
 }
 

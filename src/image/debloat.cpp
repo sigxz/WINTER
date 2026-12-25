@@ -326,6 +326,12 @@ const wchar_t* CategoryName(Category category) {
     }
 }
 
+// "Remove" for apps and packages, "Disable" for features: DISM cannot remove a
+// feature at all, so the screens must not claim it does.
+const wchar_t* ActionVerb(Category category) {
+    return category == Category::Features ? L"Disable" : L"Remove";
+}
+
 const wchar_t* TierName(Category category, Tier tier) {
     switch (category) {
         case Category::Apps:
@@ -348,8 +354,8 @@ const wchar_t* TierName(Category category, Tier tier) {
         default:
             switch (tier) {
                 case Tier::One: return L"Safe features";
-                case Tier::Two: return L"Remove everything except security";
-                case Tier::Three: return L"Remove everything";
+                case Tier::Two: return L"Disable everything except security";
+                case Tier::Three: return L"Disable everything";
                 case Tier::Four:
                 default: return L"Custom";
             }

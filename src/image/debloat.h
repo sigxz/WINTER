@@ -49,6 +49,8 @@ bool ParseSelection(const std::wstring& raw, size_t count, std::vector<size_t>& 
 bool Apply(Category category, const std::wstring& mountDir, const Item& item, std::string& error);
 
 const wchar_t* CategoryName(Category category);
+const wchar_t* ActionVerb(Category category);
+
 const wchar_t* TierName(Category category, Tier tier);
 const wchar_t* TierDetail(Category category, Tier tier);
 

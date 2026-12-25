@@ -28,6 +28,7 @@ enum class Screen {
     IsoPlan,
     UsbDisk,
     UsbSource,
+    UsbLayout,
     UsbPlan,
     Credits,
     Cleanup,

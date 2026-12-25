@@ -83,6 +83,36 @@ bool UnpackFromIso(const std::wstring& sevenZip, const std::wstring& iso, const 
     return fs::FileExists(paths::Join(outDir, name));
 }
 
+// A staging folder that is genuinely empty.
+//
+// output\fromiso is reused between runs, but an image mounted from it in an
+// earlier session still holds install.esd open, and Windows then refuses to
+// delete the folder. Reporting that as "the ISO holds no install.esd" blamed
+// the picked file for a workspace lock, so a held folder now steps aside and
+// the unpack continues in fromiso-2, fromiso-3 and so on.
+std::wstring FreshStaging(std::string& error) {
+    for (int attempt = 1; attempt <= 9; ++attempt) {
+        const std::wstring name =
+            attempt == 1 ? std::wstring(L"fromiso") : L"fromiso-" + std::to_wstring(attempt);
+        const std::wstring stage = paths::Join(paths::Output(), name);
+
+        if (fs::DirExists(stage)) {
+            fs::RemoveTree(stage);
+            if (fs::DirExists(stage)) {
+                log::Warn(L"mount: staging folder is held open, stepping past " + stage);
+                continue;
+            }
+        }
+
+        paths::Ensure(stage);
+        if (fs::DirExists(stage)) return stage;
+    }
+
+    error = "every staging folder under output is held open, most likely by an image "
+            "still mounted from an earlier run";
+    return std::wstring();
+}
+
 }  // namespace
 
 bool IsImageFile(const std::wstring& path) {
@@ -124,9 +154,16 @@ std::wstring ResolveForMount(const std::wstring& picked, std::string& error) {
     const std::wstring sevenZip = SevenZip(error);
     if (sevenZip.empty()) return std::wstring();
 
-    const std::wstring stage = paths::Join(paths::Output(), L"fromiso");
-    fs::RemoveTree(stage);
-    paths::Ensure(stage);
+    const std::wstring stage = FreshStaging(error);
+    if (stage.empty()) {
+        // Nothing was unpacked and nothing was deleted: the picked ISO was never
+        // read. Saying "the ISO holds no install.esd" here blamed the file for a
+        // workspace lock, which is what made this look like a broken image.
+        log::Step(L"mount: iso staging", 1, text::Widen(error));
+        error = "a staged image from an earlier run is still in use, so the ISO was not "
+                "unpacked. Unmount that image and try again.\n" + error;
+        return std::wstring();
+    }
 
     log::Step(L"mount: unpacking " + picked, 0, L"");
 

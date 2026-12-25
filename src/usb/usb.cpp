@@ -433,14 +433,15 @@ Plan Inspect(const std::wstring& mediaRoot, const std::wstring& label) {
 
     if (fs::FileExists(esd)) {
         plan.installBytes = fs::Size(esd);
-        plan.layout = Layout::Fat32Mbr;
+        plan.layout = Layout::Mbr;
     } else if (fs::FileExists(swm)) {
         plan.installBytes = fs::Size(swm);
-        plan.layout = Layout::Fat32Mbr;
+        plan.layout = Layout::Mbr;
     } else if (fs::FileExists(wim)) {
         plan.installBytes = fs::Size(wim);
+        // Both boot modes use FAT32, so only the file limit decides.
         plan.needsSplit = plan.installBytes + kFat32Margin > kFat32Limit;
-        plan.layout = plan.needsSplit ? Layout::NtfsGpt : Layout::Fat32Mbr;
+        plan.layout = Layout::Mbr;
     } else {
         plan.error = "the media tree has no install.wim, install.esd or install.swm";
         return plan;
@@ -532,13 +533,13 @@ Plan InspectIso(const std::wstring& mediaIso, const std::wstring& label) {
     }
 
     if (hasEsd) {
-        plan.layout = Layout::Fat32Mbr;
+        plan.layout = Layout::Mbr;
         plan.needsSplit = true;
     } else if (hasSwm) {
-        plan.layout = Layout::Fat32Mbr;
+        plan.layout = Layout::Mbr;
     } else if (hasWim) {
         plan.needsSplit = plan.installBytes + kFat32Margin > kFat32Limit;
-        plan.layout = plan.needsSplit ? Layout::NtfsGpt : Layout::Fat32Mbr;
+        plan.layout = Layout::Mbr;
     } else {
         plan.error = "the media carries no install.wim, install.esd or install.swm";
         return plan;
@@ -582,16 +583,10 @@ bool Prepare(Plan& plan, std::string& error) {
             return false;
         }
         plan.installBytes = fs::Size(wim);
-        if (!plan.layoutPinned) {
-            plan.needsSplit = plan.installBytes + kFat32Margin > kFat32Limit;
-            plan.layout = plan.needsSplit ? Layout::NtfsGpt : Layout::Fat32Mbr;
-        } else {
-            // The approved layout stands. Only the split decision is left, and
-            // it can only go one way: FAT32 needs parts below the file limit,
-            // NTFS must never be split, since setup reads a lone .wim.
-            plan.needsSplit = plan.layout == Layout::Fat32Mbr &&
-                              plan.installBytes + kFat32Margin > kFat32Limit;
-        }
+        // One rule for both boot modes: FAT32 refuses a file above 4 GiB, so
+        // an image that large is split. The approved boot mode is untouched.
+        plan.needsSplit = plan.installBytes + kFat32Margin > kFat32Limit;
+        if (!plan.layoutPinned) plan.layout = Layout::Mbr;
     }
 
     // The plan's byte count has to follow the tree that will actually be
@@ -603,7 +598,7 @@ bool Prepare(Plan& plan, std::string& error) {
         }
     };
 
-    if (plan.layout == Layout::NtfsGpt || !plan.needsSplit || !fs::FileExists(wim)) {
+    if (!plan.needsSplit || !fs::FileExists(wim)) {
         measure();
         return true;
     }
@@ -648,7 +643,8 @@ bool Prepare(Plan& plan, std::string& error) {
     return true;
 }
 
-bool Write(const Disk& target, const Plan& plan, const Progress& progress, std::string& error) {
+bool Write(const Disk& target, const Plan& plan, const Progress& progress, std::string& error,
+           std::wstring& report) {
     auto step = [&](const wchar_t* name) {
         if (progress.step) progress.step(name, progress.ctx);
     };
@@ -702,17 +698,20 @@ bool Write(const Disk& target, const Plan& plan, const Progress& progress, std::
                 hasEsd = true;
             }
         }
+        // Both boot modes are FAT32, so the same two rules apply to each: no
+        // solid .esd, since setup cannot read one from a stick, and no single
+        // file above the limit. A missing image is caught after the copy, where
+        // the staged tree and the stick can be compared file by file.
         if (hasEsd) {
-            error = "the staged media still holds a solid .esd, which cannot be written as approved";
+            error = "the staged media still holds a solid .esd, so the stick would install nothing";
             return false;
         }
-        if (plan.layout == Layout::NtfsGpt && hasSwm) {
-            error = "the staged image was split for FAT32, but NTFS was approved";
+        if (!hasWim && !hasSwm) {
+            error = "the staged media has no install image at all";
             return false;
         }
-        if (plan.layout == Layout::Fat32Mbr && hasWim &&
-            imageBytes + (64LL * 1024 * 1024) > 4LL * 1024 * 1024 * 1024) {
-            error = "the staged install.wim is above the FAT32 file limit, but FAT32 was approved";
+        if (hasWim && imageBytes + (64LL * 1024 * 1024) > 4LL * 1024 * 1024 * 1024) {
+            error = "the staged install.wim is above the FAT32 file limit and was not split";
             return false;
         }
     }
@@ -722,13 +721,9 @@ bool Write(const Disk& target, const Plan& plan, const Progress& progress, std::
     // the shell's own format command refuses.
     DropLetters(target.number);
 
-    const bool gpt = plan.layout == Layout::NtfsGpt;
+    const bool gpt = plan.layout == Layout::UefiGpt;
     std::wstring label = plan.label.empty() ? std::wstring(L"WINTER") : plan.label;
-    if (gpt) {
-        if (label.size() > 32) label.resize(32);
-    } else {
-        if (label.size() > 11) label.resize(11);
-    }
+    if (label.size() > 11) label.resize(11);   // both modes are FAT32
 
     std::wstring script;
     script += L"select disk " + std::to_wstring(target.number) + L"\r\n";
@@ -741,8 +736,10 @@ bool Write(const Disk& target, const Plan& plan, const Progress& progress, std::
     if (needConvert) script += gpt ? L"convert gpt\r\n" : L"convert mbr\r\n";
     script += L"create partition primary\r\n";
     if (!gpt) script += L"active\r\n";
-    script += L"format fs=" + std::wstring(gpt ? L"ntfs" : L"fat32") + L" quick label=\"" + label +
-              L"\"\r\n";
+    // UEFI firmware reads directories off FAT32 itself and does not need a
+    // boot flag or a separate EFI partition, which is the shape Microsoft's
+    // own setup media ships in. The boot files live in \efi and \boot.
+    script += L"format fs=fat32 quick label=\"" + label + L"\"\r\n";
     script += L"assign\r\n";
     script += L"exit\r\n";
 
@@ -753,14 +750,15 @@ bool Write(const Disk& target, const Plan& plan, const Progress& progress, std::
         log::Step(L"usb: diskpart", 1, PhysicalDrive(target.number));
         return false;
     }
+    // diskpart exits 0 even when an individual command inside the script was
+    // refused, so its own tail is scanned: a stick that was never cleaned or
+    // never formatted reports success and then holds nothing.
     log::Step(L"usb: diskpart", 0,
-              PhysicalDrive(target.number) + L" " + (gpt ? L"NTFS/GPT" : L"FAT32/MBR"));
+              PhysicalDrive(target.number) + L" " + (gpt ? L"FAT32/GPT" : L"FAT32/MBR"));
 
     // The new volume needs a moment to appear, and a moment more before it
-    // serves files. Waiting here beats failing the copy on the first file.
-    // A freshly formatted volume needs a moment to be published, and a moment
-    // more before it serves files. The window is generous because a slow stick
-    // on a busy machine can take several seconds to settle.
+    // serves files. The window is generous because a slow stick on a busy
+    // machine can take several seconds to settle.
     step(L"waiting for the new volume");
     std::wstring drive;
     for (int attempt = 0; attempt < 120 && drive.empty(); ++attempt) {
@@ -790,8 +788,8 @@ bool Write(const Disk& target, const Plan& plan, const Progress& progress, std::
     //
     // /mbr rewrites sector 0 of the disk. On an MBR stick that is the boot code
     // a BIOS machine needs, but on a GPT disk sector 0 is the protective MBR and
-    // the boot path is the EFI partition plus the files themselves. Writing MBR
-    // code there is pointless at best, so it is sent only for FAT32/MBR.
+    // the boot path is the files themselves. Writing MBR code there is pointless
+    // at best, so it is sent only for the MBR mode.
     std::vector<std::wstring> bootArgs{L"/nt60", drive, L"/force"};
     if (!gpt) bootArgs.push_back(L"/mbr");
 
@@ -813,6 +811,46 @@ bool Write(const Disk& target, const Plan& plan, const Progress& progress, std::
     }
     log::Step(L"usb: copy", 0, drive + L":");
 
+    // The copy is the one stage that can silently write nothing: a volume that
+    // lost its letter, was replugged, or is write-protected fails one file at a
+    // time in ways a retry hides. So the stick is measured against the staged
+    // tree afterwards, and the image the installer needs is named directly,
+    // because a stick without install.wim or install.swm boots into setup and
+    // then has nothing to install.
+    const std::wstring root = drive + L"\\";
+    const std::wstring stickSources = paths::Join(root, L"sources");
+    long long staged = 0;
+    long long copied = 0;
+    for (const std::wstring& file : fs::FindRecursive(plan.media, L"*")) staged += fs::Size(file);
+    for (const std::wstring& file : fs::FindRecursive(root, L"*")) copied += fs::Size(file);
+
+    bool hasImage = false;
+    for (const std::wstring& name : fs::ListFiles(stickSources)) {
+        const std::wstring lower = text::Widen(text::Lower(text::Narrow(name)));
+        if (lower == L"install.wim" ||
+            (lower.rfind(L"install", 0) == 0 && lower.find(L".swm") != std::wstring::npos)) {
+            hasImage = true;
+            break;
+        }
+    }
+
+    if (!hasImage) {
+        error = "the copy finished but the stick has no install.wim or install.swm in "
+                "sources, so setup would find no image. The staged tree was kept at " +
+                text::Narrow(plan.media);
+        log::Step(L"usb: verify", 1, drive + L":");
+        return false;
+    }
+    if (copied < staged) {
+        error = "only " + text::Narrow(text::HumanBytes(copied)) + " of " +
+                text::Narrow(text::HumanBytes(staged)) +
+                " reached the stick, so it is incomplete";
+        log::Step(L"usb: verify", 1, drive + L":");
+        return false;
+    }
+    log::Step(L"usb: verify", 0, drive + L": " + text::HumanBytes(copied));
+
+    report = text::HumanBytes(copied);
     return true;
 }
 

@@ -1,6 +1,6 @@
 # WINTER
 
-**Windows Image Normalizer - Trim, Extract, Rebuild.** v1.0
+**Windows Image Debloater - Download, Debloat, Deploy.** v1.0
 
 A single self-contained ~9 MB Windows executable. No installer, no .NET, no
 runtime to download. Drop it anywhere and run it; everything it caches lives in

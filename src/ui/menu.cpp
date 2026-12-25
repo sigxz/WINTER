@@ -208,19 +208,31 @@ void ResetSession(Session& s) {
     }
 }
 
-// Every exit goes through here. A finished session should not leave its last
-// screen behind: the scrollback is cleared so the next thing typed into the
-// console starts on an empty window.
-int Finish(Session& s, int code) {
-    ResetSession(s);
-    ClearScreen();
-    return code;
-}
-
 void Banner() {
     Line(L"");
     Line(L"  \x1b[1;37mW I N T E R\x1b[0m   \x1b[90mv" + std::wstring(kVersion) + L"\x1b[0m");
     Line(L"  \x1b[36mDownload, debloat, deploy Windows.\x1b[0m");
+}
+
+// Every exit goes through here. A finished session should not leave its last
+// screen behind: the scrollback is cleared so the next thing typed into the
+// console starts on an empty window.
+int Finish(Session& s, int code) {
+    // The screen is replaced before the cleanup runs, not after. Discarding a
+    // mount is DISM's work and takes seconds on a large image, and while it ran
+    // the last menu stayed on screen with a spent "Select:" prompt under it, so
+    // the program looked like it had ignored the 0.
+    ClearScreen();
+    Banner();
+    Line(L"");
+    Line(L"  \x1b[1mClosing WINTER.\x1b[0m");
+    if (!s.mountedEntry.mountDir.empty()) {
+        Detail(L"Discarding the image left mounted. This can take a moment ...");
+    }
+
+    ResetSession(s);
+    ClearScreen();
+    return code;
 }
 
 // Every screen starts here, and only on entry. Retries never clear, so a typo
@@ -536,14 +548,16 @@ void DrawDebloatTier(const Session& s) {
 void DrawDebloatList(const Session& s) {
     BeginScreen((std::wstring(L"Debloat \x1b[0m\x1b[90m> ") +
                  debloat::CategoryName(s.debCat) + L" > Choose").c_str());
-    Crumb(L"Type what to " + std::wstring(s.debCat == debloat::Category::Features
-                                              ? L"disable, as in 1,4,9-12"
-                                              : L"remove, as in 1,4,9-12"));
+    Crumb(std::wstring(L"Type what to ") +
+          (s.debCat == debloat::Category::Features ? L"disable, as in 1,4,9-12"
+                                                  : L"remove, as in 1,4,9-12"));
 
     for (size_t i = 0; i < s.debPresent.size(); ++i) {
         const debloat::Item& item = s.debPresent[i];
-        Numbered((int)i + 1, item.label, item.core ? L"core, removing it will break the image"
-                                                   : item.note);
+        Numbered((int)i + 1, item.label,
+                 item.core ? std::wstring(L"core, ") + debloat::ActionVerb(s.debCat) +
+                                 L"ing it will break the image"
+                           : item.note);
     }
     Line(L"");
     Line(L"  \x1b[1m0\x1b[0m  Back");
@@ -569,7 +583,7 @@ void DrawDebloatPlan(const Session& s) {
     Line(L"  " + Count((long long)s.debPlan.size(), L"items") + L" will be changed:");
     Line(L"  the image is only rewritten when the mount is unmounted with save.");
     Line(L"");
-    Line(L"  \x1b[1m1\x1b[0m  Remove them");
+    Line(L"  \x1b[1m1\x1b[0m  " + std::wstring(debloat::ActionVerb(s.debCat)) + L" them");
     BackRow();
 }
 
@@ -791,7 +805,24 @@ std::wstring LabelFromMedia(const std::wstring& media) {
 }
 
 const wchar_t* LayoutName(usb::Layout layout) {
-    return layout == usb::Layout::NtfsGpt ? L"NTFS, GPT" : L"FAT32, MBR";
+    return layout == usb::Layout::UefiGpt ? L"FAT32, GPT, UEFI" : L"FAT32, MBR, BIOS";
+}
+
+// The boot mode is the one choice the media cannot make for the user: a stick
+// that boots in an old BIOS machine and one that boots under UEFI carry the
+// same files, but a different partition table and boot sector.
+void DrawUsbLayout(const Session& s) {
+    BeginScreen(L"Write USB \x1b[0m\x1b[90m> How should it boot?");
+    Crumb(s.usbMedia);
+
+    Line(L"  \x1b[90mThe files are the same either way; only the partition table\x1b[0m");
+    Line(L"  \x1b[90mand the boot code differ. Pick what the target machine uses.\x1b[0m");
+    Line(L"");
+    Numbered(1, L"UEFI", L"GPT, FAT32, for anything made after 2012");
+    Numbered(2, L"BIOS (legacy)", L"MBR, FAT32, for older machines and VMs");
+    Line(L"");
+    Line(L"  \x1b[90mNot sure? Check whether the firmware screen says UEFI or Legacy.\x1b[0m");
+    BackRow();
 }
 
 void DrawUsbSource(const Session& s) {
@@ -862,6 +893,7 @@ void DrawUsbPlan(const Session& s) {
     Line(L"  \x1b[90mMedia\x1b[0m   " + s.usbMedia);
     Line(L"  \x1b[90mLabel\x1b[0m   " + s.usbPlan.label);
     Line(L"  \x1b[90mLayout\x1b[0m  " + std::wstring(LayoutName(s.usbPlan.layout)));
+    Line(L"  \x1b[90mCopies\x1b[0m  the debloated image from the live mount");
     Line(L"");
     Line(L"  \x1b[90mTarget\x1b[0m  " + DiskName(s.usbTarget));
     Line(L"  \x1b[90mSize\x1b[0m    " + text::HumanBytes(s.usbTarget.bytes));
@@ -1011,7 +1043,8 @@ void RunUsbWrite(Session& s) {
     progress.ctx = &live;
 
     Progress(0, 0, L"preparing");
-    const bool written = usb::Write(s.usbTarget, plan, progress, error);
+    std::wstring report;
+    const bool written = usb::Write(s.usbTarget, plan, progress, error, report);
     if (written) ProgressDone();
 
     Blank();
@@ -1020,7 +1053,8 @@ void RunUsbWrite(Session& s) {
         Detail(L"The staged media was kept only until this message; nothing else changed.");
     } else {
         Ok(L"Wrote the stick on " + DiskName(s.usbTarget) + L".");
-        Detail(LayoutName(plan.layout) + std::wstring(L", ") + text::HumanBytes(plan.need));
+        Detail(std::wstring(LayoutName(plan.layout)) + L", " +
+               (report.empty() ? text::HumanBytes(plan.need) : report) + L" verified on the stick");
     }
 
     fs::RemoveTree(usb::StagingDir());
@@ -2105,7 +2139,8 @@ int Run() {
 
                 // The confirm names the exact target and the exact effect.
                 const std::wstring question =
-                    text::Format(L"Remove %d items from ", (int)session.debPlan.size()) +
+                    std::wstring(debloat::ActionVerb(session.debCat)) +
+                    text::Format(L" %d items from ", (int)session.debPlan.size()) +
                     session.mountedEntry.imageFile + L" index " +
                     std::to_wstring(session.mountedEntry.index) + L" ?";
                 if (!Confirm(question)) {
@@ -2416,9 +2451,29 @@ int Run() {
                 // gets written. Marking it here means every later step can only
                 // follow it, never re-derive a different one.
                 session.usbPlan.layoutPinned = true;
-                log::Step(session.usbPlan.layout == usb::Layout::NtfsGpt
-                              ? L"usb: layout pinned NTFS/GPT"
-                              : L"usb: layout pinned FAT32/MBR",
+                session.screen = Screen::UsbLayout;
+                break;
+            }
+
+            case Screen::UsbLayout: {
+                DrawUsbLayout(session);
+
+                int choice = -1;
+                if (!Ask(0, 2, choice)) return Finish(session, 0);
+                if (choice == 0) {
+                    session.screen = Screen::UsbDisk;
+                    break;
+                }
+
+                // The chosen mode is the shape the stick is built in, and it is
+                // pinned here so no later step can re-derive a different one
+                // from the image size.
+                session.usbPlan.layout =
+                    choice == 1 ? usb::Layout::UefiGpt : usb::Layout::Mbr;
+                session.usbPlan.layoutPinned = true;
+                log::Step(session.usbPlan.layout == usb::Layout::UefiGpt
+                              ? L"usb: layout pinned FAT32/GPT for UEFI"
+                              : L"usb: layout pinned FAT32/MBR for BIOS",
                           0, session.usbMedia);
                 session.screen = Screen::UsbPlan;
                 break;
