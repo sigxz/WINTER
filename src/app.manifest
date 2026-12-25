@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity type="win32" name="WINTER.app" version="2026.12.24.1" processorArchitecture="amd64" />
+  <assemblyIdentity type="win32" name="WINTER.app" version="1.0.0.0" processorArchitecture="amd64" />
 
   <!-- Embedded by the resource compiler (see app.rc), not by the linker.
        The linker's manifest stage never ran in this toolchain, so it silently
