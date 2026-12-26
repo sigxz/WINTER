@@ -265,6 +265,35 @@ std::wstring Count(long long n, const wchar_t* noun) {
     return text::Format(L"%d %s", (int)n, noun);
 }
 
+// Adopts a mount that was left behind by an earlier run. Its name never made
+// it into this process, so the index table is read once, and only here: the
+// main screen then names the edition instead of printing the path of the
+// staging copy an ISO was unpacked into.
+void AdoptMount(Session& s, const mount::Entry& entry) {
+    s.mountedEntry = entry;
+    s.mountName.clear();
+    s.mountDesc.clear();
+
+    std::vector<image::Index> table;
+    std::string error;
+    if (!image::ListIndexes(entry.imageFile, table, error)) return;
+    for (const image::Index& index : table) {
+        if (index.number != entry.index) continue;
+        s.mountName = text::Widen(index.name);
+        s.mountDesc = text::Widen(index.description.empty() ? index.name : index.description);
+        return;
+    }
+}
+
+// What the mount is called on screen: the edition name when it is known, and
+// the file name alone when it is not.
+std::wstring MountLabel(const Session& s) {
+    if (!s.mountName.empty()) return s.mountName;
+    const std::wstring& file = s.mountedEntry.imageFile;
+    const size_t cut = file.find_last_of(L"\\/");
+    return cut == std::wstring::npos ? file : file.substr(cut + 1);
+}
+
 void DrawMain(const Session& s) {
     BeginScreen(L"");
     Line(L"");
@@ -298,7 +327,7 @@ void DrawMain(const Session& s) {
 
     if (!s.mountedEntry.mountDir.empty()) {
         Line(L"");
-        Line(L"  \x1b[33mMounted\x1b[0m  " + s.mountedEntry.imageFile + L"  index " +
+        Line(L"  \x1b[33mMounted\x1b[0m  " + MountLabel(s) + L"  index " +
              std::to_wstring(s.mountedEntry.index));
         Detail(L"at " + s.mountedEntry.mountDir);
     }
@@ -918,6 +947,19 @@ void DrawUsbPlan(const Session& s) {
 // so the stick always holds what the mount holds right now.
 bool StageUsbTree(Session& s, std::string& error) {
     const std::wstring stage = usb::StagingDir();
+
+    // A tree that is already complete is the tree that was last written. Rebuilding
+    // it would discard a verified install image and pay the whole staging cost
+    // again, so an intact one is reused as it stands. The check is the same one
+    // the write itself uses, which keeps the two from disagreeing.
+    if (fs::DirExists(stage)) {
+        usb::Plan existing = usb::Inspect(stage, s.usbPlan.label);
+        if (existing.ok) {
+            log::Step(L"usb: reuse staged tree", 0, stage);
+            return true;
+        }
+    }
+
     fs::RemoveTree(stage);
     paths::Ensure(stage);
 
@@ -1022,9 +1064,12 @@ void RunUsbWrite(Session& s) {
             shape = L"no install image yet";
         }
 
-        Line(L"  \x1b[90mApproved\x1b[0m  " + std::wstring(LayoutName(s.usbPlan.layout)));
-        Line(L"  \x1b[90mStaged\x1b[0m    " + std::wstring(LayoutName(plan.layout)) +
-             L"   \x1b[90m" + shape + L"\x1b[0m");
+        // The layout cannot differ from what was approved: it is pinned to
+        // that choice before Prepare runs, so printing it twice only raised
+        // the question of why the same words appeared on two rows. One row
+        // states how the stick is shaped, the next what goes on it.
+        Line(L"  \x1b[90mLayout\x1b[0m  " + std::wstring(LayoutName(plan.layout)));
+        Line(L"  \x1b[90mImage\x1b[0m   " + shape);
         Line(L"");
     }
 
@@ -1731,7 +1776,17 @@ int Run() {
                 int choice = -1;
                 if (!Ask(0, count, choice)) return Finish(session, 0);
                 if (choice == 0) {
-                    if (!again.entries.empty()) {
+                    // One healthy read-write entry is exactly the mount the rest
+                    // of the program services, so it is adopted rather than left
+                    // as an unknown entry the other menus refuse to use.
+                    const bool adopted = again.entries.size() == 1 &&
+                                         again.entries[0].readWrite && again.entries[0].ok;
+                    if (adopted) {
+                        AdoptMount(session, again.entries[0]);
+                        Ok(L"Using the image already mounted.");
+                        Blank();
+                        Pause();
+                    } else if (!again.entries.empty()) {
                         Warn(L"That image stays mounted, and DISM will keep refusing to mount it.");
                         Blank();
                         Pause();

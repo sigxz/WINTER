@@ -476,7 +476,20 @@ bool Inventory(Category category, const std::wstring& mountDir, std::vector<Item
                     item.core = foundational || AnyBegins(name, kCorePackages);
                     item.security = AnyContains(name, kSecurityPackages);
                     item.safeBloat = AnyBegins(name, kSafeBloatPackages);
-                    usable = !foundational;
+
+                    // Only a package the image actually installed can be
+                    // removed. A staged package is payload that was laid down
+                    // but never applied, so DISM answers 0x800f0805 for it and
+                    // the run fills with failures that were never removable.
+                    // The staged copies of an update sit next to the installed
+                    // one, which is why the same name showed up twice.
+                    const std::string stateText = state == record.end()
+                                                      ? std::string("Installed")
+                                                      : state->second;
+                    const bool installed = !Contains(stateText, "Staged") &&
+                                           !Contains(stateText, "Not Present") &&
+                                           !Contains(stateText, "Uninstall Pending");
+                    usable = !foundational && installed;
                 }
             } break;
 

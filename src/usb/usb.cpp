@@ -736,42 +736,100 @@ bool Write(const Disk& target, const Plan& plan, const Progress& progress, std::
     if (needConvert) script += gpt ? L"convert gpt\r\n" : L"convert mbr\r\n";
     script += L"create partition primary\r\n";
     if (!gpt) script += L"active\r\n";
-    // UEFI firmware reads directories off FAT32 itself and does not need a
-    // boot flag or a separate EFI partition, which is the shape Microsoft's
-    // own setup media ships in. The boot files live in \efi and \boot.
-    script += L"format fs=fat32 quick label=\"" + label + L"\"\r\n";
-    script += L"assign\r\n";
     script += L"exit\r\n";
 
     step(L"erasing the stick");
     std::string output;
-    if (!RunDiskpart(script, output)) {
+    const bool scriptOk = RunDiskpart(script, output);
+    // diskpart reports a refused command in its text and still exits 0, so the
+    // run counts as failed when either the exit code or the text says so.
+    const bool refused = output.find("no volume selected") != std::string::npos ||
+                         output.find("no volume specified") != std::string::npos ||
+                         output.find("failed to") != std::string::npos ||
+                         output.find("Invalid") != std::string::npos ||
+                         output.find("The arguments") != std::string::npos;
+    if (!scriptOk || refused) {
         error = "diskpart could not prepare the stick: " + text::Narrow(proc::ErrorTail(output, 6));
         log::Step(L"usb: diskpart", 1, PhysicalDrive(target.number));
+        log::Error(L"usb: diskpart output " + proc::ErrorTail(output, 12));
         return false;
     }
-    // diskpart exits 0 even when an individual command inside the script was
-    // refused, so its own tail is scanned: a stick that was never cleaned or
-    // never formatted reports success and then holds nothing.
-    log::Step(L"usb: diskpart", 0,
-              PhysicalDrive(target.number) + L" " + (gpt ? L"FAT32/GPT" : L"FAT32/MBR"));
 
-    // The new volume needs a moment to appear, and a moment more before it
-    // serves files. The window is generous because a slow stick on a busy
-    // machine can take several seconds to settle.
-    step(L"waiting for the new volume");
+    // The format is a second script on purpose. `format` acts on a volume, and
+    // whether a freshly created partition already has one is not something the
+    // caller can predict: inside a single script diskpart sometimes answered
+    // "there is no volume specified" and formatted nothing. Once the partition
+    // is committed to the disk, the letter is asked for, assigned, and the
+    // volume is selected by that letter, so the format cannot land on a volume
+    // belonging to another disk.
+    step(L"formatting the stick");
+    // A partition created a moment ago is published to the system with a letter
+    // before it carries a filesystem. Probing it as a directory asks the wrong
+    // question: an unformatted volume has a letter and no root directory, so the
+    // wait would time out on a stick that is perfectly ready to be formatted.
+    // What is wanted is only that Windows has published the mount point, which
+    // is what makes `select volume <letter>` resolve.
     std::wstring drive;
-    for (int attempt = 0; attempt < 120 && drive.empty(); ++attempt) {
+    for (int attempt = 0; attempt < 240; ++attempt) {
         if (attempt > 0) Sleep(250);
         drive = LetterForDisk(target.number);
         if (drive.empty()) continue;
-        if (!fs::DirExists(drive + L"\\")) drive.clear();
+        wchar_t volume[MAX_PATH] = L"";
+        if (GetVolumeNameForVolumeMountPointW((drive + L"\\").c_str(), volume, MAX_PATH)) break;
+        drive.clear();
     }
     if (drive.empty()) {
         error = "disk " + text::Narrow(number) +
-                " was formatted but no drive letter appeared for it";
+                " was partitioned but Windows never published a volume for it";
+        log::Step(L"usb: format", 1, PhysicalDrive(target.number));
         return false;
     }
+
+    std::wstring format;
+    format += L"select volume " + drive + L"\r\n";
+    format += L"format fs=fat32 quick label=\"" + label + L"\"\r\n";
+    format += L"exit\r\n";
+
+    std::string formatOutput;
+    const bool formatOk = RunDiskpart(format, formatOutput);
+    // The same trap as above: a refused `format` still lets the script exit 0.
+    const bool formatRefused = formatOutput.find("no volume selected") != std::string::npos ||
+                               formatOutput.find("no volume specified") != std::string::npos ||
+                               formatOutput.find("failed to") != std::string::npos ||
+                               formatOutput.find("Invalid") != std::string::npos ||
+                               formatOutput.find("The arguments") != std::string::npos;
+    if (!formatOk || formatRefused) {
+        error = "diskpart could not format " + text::Narrow(drive) + ": " +
+                text::Narrow(proc::ErrorTail(formatOutput, 6));
+        log::Step(L"usb: format", 1, drive + L":");
+        log::Error(L"usb: format output " + proc::ErrorTail(formatOutput, 12));
+        return false;
+    }
+
+    // The exit code and the text both lie often enough that the volume is asked
+    // what it actually carries. A freshly created partition can get a letter
+    // while still holding no filesystem, and copying onto that produces a stick
+    // that boots into setup and finds nothing.
+    step(L"checking the new filesystem");
+    wchar_t fsName[MAX_PATH] = L"";
+    if (!GetVolumeInformationW((drive + L"\\").c_str(), nullptr, 0, nullptr, nullptr, nullptr,
+                               fsName, MAX_PATH)) {
+        error = "disk " + text::Narrow(number) + " holds a volume whose filesystem cannot be read";
+        log::Step(L"usb: filesystem", 1, drive + L":");
+        return false;
+    }
+    const std::wstring filesystem = fsName;
+    if (text::Lower(text::Narrow(filesystem)) != "fat32") {
+        error = "disk " + text::Narrow(number) + " was formatted " +
+                text::Narrow(filesystem.empty() ? std::wstring(L"with no filesystem") : filesystem) +
+                ", not FAT32, so nothing was copied";
+        log::Step(L"usb: filesystem", 1, drive + L": " + filesystem);
+        return false;
+    }
+    log::Step(L"usb: format", 0, drive + L": " + (gpt ? L"FAT32/GPT" : L"FAT32/MBR"));
+    log::Step(L"usb: filesystem", 0, drive + L": " + filesystem);
+    log::Step(L"usb: diskpart", 0,
+              PhysicalDrive(target.number) + L" " + (gpt ? L"FAT32/GPT" : L"FAT32/MBR"));
 
     // Boot code, so a BIOS machine finds the partition. UEFI reads the files
     // directly, but leaving this out breaks half the machines that see the
