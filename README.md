@@ -2,179 +2,78 @@
 
 **Windows Image Debloater - Download, Debloat, Deploy.** v1.0
 
-A single self-contained ~9 MB Windows executable. No installer, no .NET, no
-runtime to download. Drop it anywhere and run it; everything it caches lives in
+A single self-contained Windows executable. No installer, no .NET, no runtime to
+download. Drop it anywhere and run it; everything it caches lives in
 `%LOCALAPPDATA%\WINTER`, and the only things it hands back are the images you
 asked for.
 
 ---
 
-## What works in 1.0
+## Menu
 
-| # | Feature | State |
-|---|---------|-------|
-| 1 | Download a Windows ISO | Works |
-| 2 | Mount / unmount an image for servicing | Works |
-| 3 | Debloat - Apps, Packages, Features | Works |
-| 4 | Write a bootable USB | Works |
-| 5 | Build a bootable ISO | Works |
-| 6 | Credits | Works |
-| 7 | Clear workspace | Works |
+| # | Entry | What it does |
+|---|-------|--------------|
+| 1 | Download Windows ISO | Fetches a UUP set and builds a bootable ISO |
+| 2 | Mount / unmount image | Servicing mount from `.wim`, `.esd`, `.swm` or `.iso` |
+| 3 | Debloat image | Apps, Packages, Features, four tiers each |
+| 4 | Write bootable USB | Setup media from an ISO, image from the live mount |
+| 5 | Build ISO | Captures the live mount into a finished ISO |
+| 6 | Credits | People and components |
+| 7 | Clear workspace | Wipes caches and logs, refuses while mounted |
 
-All seven entries are live. Nothing in the menu is a placeholder.
+The order is the real flow: download, mount, debloat, deploy.
 
-The order is deliberate: writing a stick does not need an ISO. An ISO is only a
-container around a folder, and what makes a stick boot is the setup media tree
-(`bootmgr`, `boot\`, `efi\`, `sources\boot.wim`, `sources\install.wim`), not the
-installed `Windows\` tree that lives inside a mount. Menu 4 therefore reads the
-boot tree from a setup ISO and the image from the live mount, copies the result
-to the stick, writes the boot sector for legacy BIOS, and handles the 4 GB FAT32
-file limit by splitting `install.wim` or by formatting NTFS. Menu 5 is the
-optional archive step, for when the build has to be kept as one shareable file.
+## Download
 
-The menu follows the actual flow - download, mount, debloat, deploy. Mounting is
-the only step that prepares an image: give it an `.iso` and it unpacks
-`sources\install.esd` into the workspace itself, so there is nothing to convert
-by hand first.
+Files are fetched per file with failover: **WinHTTP -> BITS -> aria2c**, so one
+bad file does not restart the run. Downloads resume from partials. The converter runs
+windowless with a live line for step, bytes and elapsed time.
 
-### 1 - Download Windows ISO
+## Mount
 
-Pick product, release, architecture. Files are fetched per file with failover:
-**WinHTTP → BITS → aria2c**, so a file that fails one way is demoted for that
-file only instead of restarting the run. Downloads resume from partials, and a
-stale oversized partial or an `HTTP 416` resets that one file safely.
+- `.wim` is used as-is, `.esd` is read directly by wimlib.
+- `.iso` has its `sources\install.esd` unpacked to `output\fromiso` first.
+- Every mount is read-write, and nothing reaches the image until **Unmount and
+  save**.
+- While mounted, every other entry except 3, 4 and 5 is locked.
+- If WINTER dies mid-mount, the next start shows a recovery screen and asks
+  explicitly to discard, commit or clear. Nothing is auto-deleted or
+  auto-committed.
 
-Verified end to end: 98 files, 8.29 GB, zero failures.
+## Debloat
 
-When the download finishes, the official UUP converter turns the verified
-package set into a bootable ISO. It runs windowless: WINTER shows the current
-step, the bytes written and the elapsed time on its own screen instead of
-handing the console over to another program.
+Works on the image you already mounted, never a hidden second one.
 
-### 2 - Mount / unmount
+| Tier | Scope |
+|------|-------|
+| 1 Safe | Legacy and optional payload only |
+| 2 No security | Everything removable except servicing, security, language |
+| 3 Everything | Everything removable except the bare bootable core |
+| 4 Custom | Your own pick |
 
-Hand it any `.wim`, `.esd`, `.swm` or `.iso`:
+Every item gets its own log line with an exit code. A package the image does not
+carry (`0x800f0805`) is reported and skipped, not fatal to the run.
 
-- `.wim` is used as-is.
-- `.esd` is read directly by wimlib, so no expansion step is needed.
-- `.iso` has its `sources\install.esd` (or `install.wim`) unpacked to
-  `output\fromiso` first, then that copy is mounted.
+## Write USB
 
-Servicing happens through DISM against the mounted image. Every mount is
-read-write, so the image can actually be serviced, and nothing reaches the
-`.wim` until you choose **Unmount and save**.
+Two explicit choices, both FAT32: `1 UEFI` (GPT) and `2 MBR/BIOS`. The boot tree
+comes from a setup ISO, the image from the debloated live mount. If `install.wim`
+exceeds the FAT32 limit it is split. `diskpart` handles the erase, partition table
+and format; `bootsect` writes boot code, with `/mbr` on the MBR path only. The
+staging tree is always removed afterwards.
 
-- While an image is mounted, every other menu entry except 3, 4 and 5 is locked.
-- **Unmount and throw the changes away** discards cleanly.
-- If WINTER dies mid-mount, the next start shows a recovery screen that
-  separates images DISM still knows about from orphaned folders, and asks you
-  explicitly to discard, commit or clear. Nothing is ever auto-deleted and
-  nothing is ever auto-committed.
+## Build ISO
 
-### 3 - Debloat
+Captures the live mount and writes an ISO beside `WINTER.exe`, using the source
+ISO for the boot files and media tree. Refuses to pack a mount that lacks
+`ntoskrnl.exe` or a loader. Expect roughly an hour for a full recapture.
 
-Debloat works on the image you already mounted, never on a second hidden one,
-so it can't silently service something other than what you're looking at. Three
-categories, four tiers each:
+## Safety
 
-| Tier | Apps | Packages | Features |
-|------|------|----------|----------|
-| 1 Safe | Keeps what Windows needs | Safe removal set | Safe disable set |
-| 2 No security | Everything not security-related | Everything removable except security | Everything removable except security |
-| 3 Everything | Bare bootable core | Bare bootable core | Bare bootable core |
-| 4 Custom | Your own pick | Your own pick | Your own pick |
-
-A run returns to the debloat menu when it finishes, so the next category is one
-keypress away rather than a trip back through the main menu.
-
-- **Apps** - provisioned Store packages. An image that ships no provisioned apps
-  says so plainly instead of opening an empty tier screen.
-
-  Apps are a property of the image, not of this tool. An empty Apps list means
-  the media genuinely stages no `.appx` payload: `ProgramData\Microsoft\Windows
-  \AppRepository\Packages` is the folder Windows records staged apps in, and
-  when it is empty DISM truthfully answers "0 provisioned Appx packages".
-  Checked against a build downloaded by this tool (`26300.10253`, internal
-  SVC_IM channel): UUP dump lists `appxPresent: true` yet no loose `.appx` or
-  `.msix` files, and none of the ESD payloads in that set contains a
-  `WindowsApps` or `AppRepository` tree. The same binary against a retail-channel
-  ISO of the same version (`26300.9168`) lists 57 apps, so the difference is the
-  source media. Internal flight sets can ship without the app payload; media
-  that carries provisioned apps lists them normally. Packages and Features are
-  unaffected and work on either.
-
-Every item gets its own log line with an exit code. One item that the image
-doesn't carry (a stale package variant answering `0x800f0805`) is reported and
-skipped; it no longer abandons the rest of the plan.
-
-### 4 - Write a bootable USB
-
-Two screens, and no hidden choices between them:
-
-- **Pick the disk.** One screen lists every removable disk with its size and
-  current layout. Nothing is selected silently and internal disks are excluded.
-- **Confirm.** Shows the source, the layout, the sizes, and the exact sentence
-  naming the disk that is about to be erased.
-
-The layout is decided by the install image, not by taste:
-
-| Condition | Result |
-|---|---|
-| `install.wim` fits under 4 GB (with margin) | FAT32 / MBR |
-| Image is larger | NTFS / GPT |
-| Source is a solid `.esd` | Expanded to `.wim` first, then split if needed |
-| FAT32 needed and image is large | Split into `.swm` parts |
-
-Before anything is erased, the staged tree is inspected again and the write
-refuses on a contradiction: a leftover `.esd` or `.swm` under an NTFS layout, or
-an oversized `.wim` under a FAT32 layout. `diskpart` handles the erase, the
-partition table and the format; `bootsect` writes the boot code, with `/mbr` on
-the MBR path only, so a GPT disk never has MBR code written to its first sector.
-
-The staging tree is always removed after the attempt, success or failure, so a
-failed write costs nothing except time.
-
-### 5 - Build a bootable ISO
-
-Captures the live mount and writes a finished ISO beside `WINTER.exe`. The boot
-files and media tree come from the source ISO the mount came from, so the result
-is a complete setup medium rather than a bare image.
-
-- Debloating first is optional. A build of an untouched mount is a repack of
-  stock media, which is supported and simply costs the capture time.
-- The capture refuses to run if the mount is not a complete Windows tree: no
-  `Windows\System32\ntoskrnl.exe`, or no `winload.exe` / `winload.efi`, means
-  the mount is broken and packing it would produce an image that cannot boot.
-- Image mode follows the source: an `.esd` source stays an `.esd`, a `.wim`
-  source stays an editable `.wim`, a pre-split source stays split.
-- Expect roughly an hour for a full recapture at these sizes.
-
-### 6 - Credits
-
-The people first: **sigxz** (writer and maintainer), **OpenCode** (agent
-harness), **DeepSeek V4.1 Flash** (pair programmer). Then one line naming the
-components WINTER is built on and one naming the Windows components it uses
-from your own install.
-
-### 7 - Clear workspace
-
-One typed confirmation, then the whole private workspace goes: UUP packages,
-build output, unpacked tools, staged backups, mounts and every log. It refuses
-outright while an image is mounted, because the mount folder lives inside the
-workspace.
-
-Finished ISOs are never in reach - they sit beside `WINTER.exe`, not in the
-workspace - so clearing costs you only caches and re-downloads them.
-
----
-
-## Safety and behaviour
-
-- Destructive actions ask for confirmation that names the exact target.
+- Destructive actions ask for a confirmation naming the exact target.
 - Writes are atomic: temporary file, then rename.
-- Nothing fails silently - every step lands in a daily log with its exit code.
+- Nothing fails silently; every step lands in a daily log with its exit code.
 - Wide-character APIs throughout; paths with spaces and non-ASCII names work.
-- Exiting clears the whole console scrollback.
 - Only one instance runs at a time.
 
 ## Workspace
@@ -183,23 +82,21 @@ workspace - so clearing costs you only caches and re-downloads them.
 %LOCALAPPDATA%\WINTER\
   logs\      winter-YYYYMMDD.log - every step and exit code
   uup\       downloaded package sets
-  output\    build output, unpacked ISO copies, staged tool backups
+  output\    build output, unpacked ISO copies
   mount\     active DISM mount points
-  tools\     embedded helpers (aria2c, 7zr, the converter) extracted on demand
+  tools\     embedded helpers, extracted on demand
 ```
 
-Finished ISOs land beside `WINTER.exe` (next to `build\Release\`), never in the
-workspace, which is why clearing the workspace cannot take them.
+Finished ISOs land beside `WINTER.exe`, never in the workspace, so clearing the
+workspace cannot take them.
 
 ## Building
 
-Requires MSVC with the C++20 toolset. Static CRT, x64 Release:
+MSVC with the C++20 toolset, static CRT, x64 Release:
 
 ```
 msbuild WINTER.vcxproj /p:Configuration=Release /p:Platform=x64
 ```
 
-Output: `build\Release\WINTER.exe`.
-
-Helpers (aria2c, 7zr, the converter archive) are embedded as RCDATA and
-extracted to `tools\` at runtime; they are not loose files next to the exe.
+Output: `build\Release\WINTER.exe`. Helpers are embedded as RCDATA and extracted
+to `tools\` at runtime.
