@@ -6,8 +6,12 @@
 #include <ntddstor.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/fs.h"
@@ -126,6 +130,12 @@ bool Describe(int number, std::wstring& model, long long& bytes, int& bus, bool&
 
 // Copies the tree, reporting bytes as they land. Folders are created first so
 // an empty directory in the media still exists on the stick.
+//
+// One file at a time leaves a cheap USB 2.0 link mostly idle: the per-file
+// latency of tens of thousands of small entries costs far more than their bytes
+// do. Small files are therefore spread over a few workers, while the handful of
+// large image files are written one after another, because interleaving big
+// sequential writes on the same stick only adds seeking.
 bool CopyTreeWithProgress(const std::wstring& from, const std::wstring& to,
                           const Progress& progress, std::string& error) {
     const std::vector<std::wstring> files = fs::FindRecursive(from, L"*");
@@ -156,35 +166,126 @@ bool CopyTreeWithProgress(const std::wstring& from, const std::wstring& to,
         CreateDirectoryW((to + L"\\" + rel).c_str(), nullptr);
     }
 
+    // Sizes are read once here rather than inside every worker: on a stick the
+    // per-file metadata query is not free, and the total is needed anyway.
+    std::vector<std::pair<long long, std::wstring>> sized;
+    sized.reserve(files.size());
     long long total = 0;
-    for (const std::wstring& file : files) total += fs::Size(file);
-
-    // The copy callback only knows its own file, so the bytes already written
-    // are carried in the context and added to the current file's offset.
-    struct State {
-        const Progress* progress;
-        long long base;
-        long long total;
-    };
-    State state{&progress, 0, total};
-
     for (const std::wstring& file : files) {
+        const long long size = fs::Size(file);
+        if (size < 0) continue;
+        sized.push_back({size, file});
+        total += size;
+    }
+    // Largest first, so every big file is finished before the small-file phase
+    // starts and never shares the stick with a hundred parallel writers.
+    std::sort(sized.begin(), sized.end(),
+              [](const std::pair<long long, std::wstring>& a,
+                 const std::pair<long long, std::wstring>& b) { return a.first > b.first; });
+
+    struct Shared {
+        long long total = 0;
+        std::atomic<long long> done{0};
+        std::atomic<size_t> next{0};
+        std::atomic<bool> failed{false};
+        std::mutex errorLock;
+        std::string errorRel;
+        const Progress* progress = nullptr;
+    } shared;
+    shared.total = total;
+    shared.progress = &progress;
+
+    auto report = [&shared](long long value) {
+        if (shared.progress->bytes) {
+            shared.progress->bytes(value, shared.total, shared.progress->ctx);
+        }
+    };
+
+    // A file is either written whole by a worker or, when it is large, streamed
+    // by this thread so its progress still moves every few megabytes.
+    const long long kBigFile = 32LL * 1024 * 1024;
+
+    long long committed = 0;
+    auto fail = [&shared](const std::wstring& rel) {
+        std::lock_guard<std::mutex> guard(shared.errorLock);
+        if (shared.errorRel.empty()) shared.errorRel = text::Narrow(rel);
+        shared.failed.store(true);
+    };
+
+    size_t index = 0;
+
+    // Phase one: the large files, one at a time, with live byte progress.
+    for (; index < sized.size() && sized[index].first >= kBigFile; ++index) {
+        if (shared.failed.load()) break;
+        const std::wstring& file = sized[index].second;
         const std::wstring rel = file.substr(from.size() + 1);
-        if (progress.bytes) progress.bytes(state.base, state.total, progress.ctx);
+
+        struct Live {
+            Shared* shared;
+            long long base;
+        } live{&shared, committed};
+
         const bool ok = fs::CopyFileWithProgress(
             file, to + L"\\" + rel,
             [](long long done, long long, void* ctx) {
-                auto* s = static_cast<State*>(ctx);
-                if (s->progress->bytes) s->progress->bytes(s->base + done, s->total, s->progress->ctx);
+                auto* l = static_cast<Live*>(ctx);
+                if (l->shared->progress->bytes) {
+                    l->shared->progress->bytes(l->base + done, l->shared->total,
+                                               l->shared->progress->ctx);
+                }
             },
-            &state);
+            &live);
         if (!ok) {
-            error = "could not write " + text::Narrow(rel);
-            return false;
+            fail(rel);
+            break;
         }
-        state.base += fs::Size(file);
+        committed += sized[index].first;
+        shared.done.store(committed);
+        report(committed);
     }
-    if (progress.bytes) progress.bytes(total, total, progress.ctx);
+
+    // Phase two: everything else, spread over a small pool. Four is enough to
+    // hide the write latency of a cheap stick without turning the copy into a
+    // seek storm on a 4 GB image that Phase one already handled.
+    const size_t firstSmall = index;
+    shared.next.store(firstSmall);
+
+    if (!shared.failed.load() && firstSmall < sized.size()) {
+        const int workerCount = 4;
+        std::vector<std::thread> workers;
+        workers.reserve((size_t)workerCount);
+
+        for (int w = 0; w < workerCount; ++w) {
+            workers.emplace_back([&sized, &from, &to, &shared]() {
+                for (;;) {
+                    if (shared.failed.load()) return;
+                    const size_t i = shared.next.fetch_add(1);
+                    if (i >= sized.size()) return;
+
+                    const std::wstring& file = sized[i].second;
+                    const std::wstring rel = file.substr(from.size() + 1);
+
+                    if (!fs::CopyFileWithProgress(file, to + L"\\" + rel, nullptr, nullptr)) {
+                        std::lock_guard<std::mutex> guard(shared.errorLock);
+                        if (shared.errorRel.empty()) shared.errorRel = text::Narrow(rel);
+                        shared.failed.store(true);
+                        return;
+                    }
+                    shared.done.fetch_add(sized[i].first);
+                }
+            });
+        }
+        for (std::thread& worker : workers) worker.join();
+    }
+
+    if (shared.failed.load()) {
+        std::lock_guard<std::mutex> guard(shared.errorLock);
+        error = "could not write " +
+                (shared.errorRel.empty() ? std::string("a staged file") : shared.errorRel);
+        return false;
+    }
+
+    report(total);
     return true;
 }
 
