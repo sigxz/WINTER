@@ -25,6 +25,9 @@ void PhaseLine(const std::wstring& text);
 // A non-positive total keeps it as bare bytes, which is what the long DISM
 // passes look like: no percentage exists, but the number still moves.
 void PhaseProgress(long long done, long long total, const std::wstring& text);
+// Same line counted in steps, for a run whose stages are known but whose
+// duration is not. Shows "n / total steps" beside the elapsed clock.
+void PhaseCount(long long done, long long total, const std::wstring& text);
 void PhaseDone();
 void ProgressDone();
 
@@ -47,7 +50,7 @@ private:
 std::wstring ReadLine(const std::wstring& prompt);
 bool ReadInt(int& value, int lo, int hi, const std::wstring& prompt);
 
-// Destructive gate: the user must type the word "yes".
+// Destructive gate: y or yes continues, anything else answers no.
 bool Confirm(const std::wstring& question);
 
 void Pause(const std::wstring& message = L"Press Enter to continue...");

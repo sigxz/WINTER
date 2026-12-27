@@ -29,6 +29,10 @@ struct Item {
     bool core = false;      // never touched by a rule-driven tier
     bool security = false;  // kept by tier 2 as well
     bool safeBloat = false; // tier 1 takes it
+    // OneDrive is not only an appx: on many images it is just Setup.exe copied
+    // into System32 by OOBE, with no provisioned package at all. Such an item
+    // carries no `id`, and Apply clears the binaries instead of calling DISM.
+    bool oneDrive = false;
 };
 
 // Reads the image mounted at `mountDir`. Items come back sorted by label.

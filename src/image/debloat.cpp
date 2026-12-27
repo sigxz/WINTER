@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <map>
 
+#include "core/fs.h"
 #include "core/log.h"
 #include "core/proc.h"
 #include "core/text.h"
@@ -178,6 +179,34 @@ const char* const kRuntimeApps[] = {
     "microsoft.services",
     "microsoft.windows.ui",
 };
+
+// OneDrive is not a normal app. Some images carry it as the provisioned appx
+// Microsoft.OneDriveSync, others only as OneDriveSetup.exe copied into the
+// system folders by OOBE, and a trimmed image carries neither. It is treated as
+// its own item so that both forms are cleared the same way, and so a removal
+// that only half applied can be run again.
+bool IsOneDriveApp(const std::string& stem) { return Begins(stem, "microsoft.onedrivesync"); }
+
+// Every place an image can keep the OneDrive installer. Removing the appx alone
+// leaves these behind, and the first sign-in runs them and brings OneDrive back.
+std::vector<std::wstring> OneDriveBinaries(const std::wstring& mountDir) {
+    std::vector<std::wstring> found;
+    const wchar_t* const names[] = {
+        L"Windows\\System32\\OneDriveSetup.exe",
+        L"Windows\\SysWOW64\\OneDriveSetup.exe",
+        L"Windows\\System32\\OneDrive.exe",
+        L"Windows\\SysWOW64\\OneDrive.exe",
+    };
+    for (const wchar_t* name : names) {
+        const std::wstring path = mountDir + L"\\" + name;
+        if (fs::FileExists(path)) found.push_back(path);
+    }
+    return found;
+}
+
+bool OneDrivePresent(const std::wstring& mountDir) {
+    return !OneDriveBinaries(mountDir).empty();
+}
 
 // ---------------------------- package rules ----------------------------
 
@@ -448,7 +477,8 @@ bool Inventory(Category category, const std::wstring& mountDir, std::vector<Item
                     item.id = text::Widen(name->second);
                     const std::string stem = AppStem(name->second);
                     item.label = text::Widen(stem);
-                    item.core = IsAppCore(stem);
+                    item.oneDrive = IsOneDriveApp(stem);
+                    item.core = !item.oneDrive && IsAppCore(stem);
                     item.safeBloat = AnyBegins(stem, kSafeBloatApps);
                     item.security = Contains(stem, "sechealth") || Contains(stem, "defender");
                     usable = true;
@@ -526,6 +556,21 @@ bool Inventory(Category category, const std::wstring& mountDir, std::vector<Item
     }
     flush();
 
+    // An image that carries only the installer, with no provisioned appx, still
+    // needs a way to remove OneDrive: it is offered as one synthetic row whose
+    // id is empty, and Apply clears the binaries for it.
+    if (category == Category::Apps && OneDrivePresent(mountDir)) {
+        const bool listed = std::any_of(out.begin(), out.end(),
+                                        [](const Item& item) { return item.oneDrive; });
+        if (!listed) {
+            Item item;
+            item.label = L"onedrive (installer only)";
+            item.note = L"setup binary";
+            item.oneDrive = true;
+            out.push_back(std::move(item));
+        }
+    }
+
     std::sort(out.begin(), out.end(), [](const Item& a, const Item& b) {
         return Lower(text::Narrow(a.label)) < Lower(text::Narrow(b.label));
     });
@@ -552,7 +597,7 @@ std::vector<Item> Plan(Category category, Tier tier, const std::vector<Item>& pr
                 // widest net a rule may cast.
                 switch (tier) {
                     case Tier::One: take = item.safeBloat; break;
-                    case Tier::Two: take = !item.security; break;
+                    case Tier::Two: take = item.oneDrive || !item.security; break;
                     case Tier::Three: take = true; break;
                     case Tier::Four:
                     default: take = false; break;  // custom: the user picks
@@ -638,9 +683,33 @@ bool ParseSelection(const std::wstring& raw, size_t count, std::vector<size_t>& 
 // ------------------------------- removal -------------------------------
 
 bool Apply(Category category, const std::wstring& mountDir, const Item& item, std::string& error) {
+    // OneDrive is cleared in two parts, and they are not interchangeable: the
+    // provisioned appx stops it being staged for new profiles, and the setup
+    // binaries in System32 are what OOBE re-runs on the first sign-in. An image
+    // that carries only the binaries has no appx to remove, and DISM answers
+    // 0x800f0805 for a package that is not there, so the call is skipped rather
+    // than allowed to fail the item.
+    std::wstring oneDriveDetail;
+    if (item.oneDrive) {
+        const std::vector<std::wstring> binaries = OneDriveBinaries(mountDir);
+        for (const std::wstring& path : binaries) {
+            if (!fs::RemoveFile(path)) {
+                error = "cannot delete " + text::Narrow(path);
+                log::Step(L"debloat: " + item.label, 1, text::Widen(error));
+                return false;
+            }
+        }
+        oneDriveDetail = text::Format(L"%d binaries removed", (int)binaries.size());
+    }
+
     std::vector<std::wstring> args = {L"/Image:" + mountDir};
     switch (category) {
         case Category::Apps:
+            if (item.oneDrive && item.id.empty()) {
+                // Installer-only: nothing for DISM to do.
+                log::Step(L"debloat: " + item.label, 0, oneDriveDetail);
+                return true;
+            }
             // Provisioned removal is what stops the app coming back for every
             // new profile; removing it from the mounted image's own users is a
             // separate step Windows does at first logon.
@@ -665,7 +734,7 @@ bool Apply(Category category, const std::wstring& mountDir, const Item& item, st
         log::Step(L"debloat: " + item.id, result.exitCode, text::Widen(error));
         return false;
     }
-    log::Step(L"debloat: " + item.id, 0, L"");
+    log::Step(L"debloat: " + item.id, 0, oneDriveDetail);
     return true;
 }
 

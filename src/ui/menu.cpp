@@ -183,19 +183,23 @@ bool BuildMatches(const std::string& build, const std::string& query) {
 
 // ----------------------------- drawing -----------------------------
 
-// Ends a session the way it started: with nothing left behind. The mount table
-// is DISM's, not this process's, so an entry that outlives the exit makes the
-// next run's first mount fail for a reason nobody can see. Changes are never
-// saved on the user's behalf, so a mount still open at exit is discarded, and
-// the ISO copy that only existed to feed that mount goes with it.
+// Declared here because the closing screen names the mounted image before the
+// helper that builds that name is defined further down.
+std::wstring MountLabel(const Session& s);
+
+// Ends a session without touching the image. A mount that is still open is left
+// exactly as it is: DISM keeps the entry, the folder stays full, and the next
+// run's recovery screen adopts it so debloating can continue where it stopped.
+// Discarding it here would throw away work the user had not saved, and closing
+// the window would then mean losing an hour of servicing.
 void ResetSession(Session& s) {
     if (!s.mountedEntry.mountDir.empty()) {
-        log::Step(L"exit: discarding the mount left open", 0, s.mountedEntry.mountDir);
-        std::string error;
-        if (!mount::Unmount(s.mountedEntry.mountDir, false, error)) {
-            log::Warn(L"exit: unmount failed: " + text::Widen(error));
-        }
+        // The backing file is the image the mount reads from. Deleting it under
+        // a live mount would break the very thing being preserved, so the whole
+        // cleanup below is skipped while a mount is open, not just the unmount.
+        log::Step(L"exit: mount left open on purpose", 0, s.mountedEntry.mountDir);
         s.mountedEntry = mount::Entry();
+        return;
     }
 
     fs::RemoveTree(paths::Join(paths::Output(), L"fromiso"));
@@ -210,28 +214,32 @@ void ResetSession(Session& s) {
 
 void Banner() {
     Line(L"");
-    Line(L"  \x1b[1;37mW I N T E R\x1b[0m   \x1b[90mv" + std::wstring(kVersion) + L"\x1b[0m");
-    Line(L"  \x1b[36mDownload, debloat, deploy Windows.\x1b[0m");
+    Line(L"  \x1b[1;37mW I N T E R\x1b[0m         \x1b[90mv" + std::wstring(kVersion) + L"\x1b[0m");
+    Line(L"  \x1b[36mDownload, Debloat, Deploy\x1b[0m");
 }
 
 // Every exit goes through here. A finished session should not leave its last
 // screen behind: the scrollback is cleared so the next thing typed into the
 // console starts on an empty window.
 int Finish(Session& s, int code) {
-    // The screen is replaced before the cleanup runs, not after. Discarding a
-    // mount is DISM's work and takes seconds on a large image, and while it ran
-    // the last menu stayed on screen with a spent "Select:" prompt under it, so
-    // the program looked like it had ignored the 0.
+    // Closing costs nothing now. The mount is left standing on purpose, so
+    // there is no DISM teardown to wait for and no reason for the window to
+    // look frozen while the last prompt is still on screen.
+    const bool mounted = !s.mountedEntry.mountDir.empty();
+    const std::wstring kept = mounted ? MountLabel(s) : std::wstring();
+
+    ResetSession(s);
+
     ClearScreen();
     Banner();
     Line(L"");
     Line(L"  \x1b[1mClosing WINTER.\x1b[0m");
-    if (!s.mountedEntry.mountDir.empty()) {
-        Detail(L"Discarding the image left mounted. This can take a moment ...");
+    if (mounted) {
+        Detail(L"The image is still mounted: " + kept);
+        Detail(L"Start WINTER again to carry on with it.");
     }
-
-    ResetSession(s);
-    ClearScreen();
+    // The screen is not cleared again here: the two lines above are the whole
+    // point of the exit, and they would be erased before the window closed.
     return code;
 }
 
@@ -296,6 +304,14 @@ std::wstring MountLabel(const Session& s) {
 
 void DrawMain(const Session& s) {
     BeginScreen(L"");
+    // The live image is named directly under the banner, above everything else.
+    // A stick or an ISO carries whatever is mounted right now, so the one fact
+    // that changes what every entry does stays at the top of the window.
+    if (!s.mountedEntry.mountDir.empty()) {
+        Line(L"");
+        Line(L"  \x1b[33mMounted\x1b[0m  " + MountLabel(s) + L"  \x1b[90mindex " +
+             std::to_wstring(s.mountedEntry.index) + L"\x1b[0m");
+    }
     Line(L"");
     Line(L"  \x1b[90mImages\x1b[0m  " + paths::Iso());
     Line(L"  \x1b[90mLog\x1b[0m     " + log::CurrentFile());
@@ -325,13 +341,8 @@ void DrawMain(const Session& s) {
     }
     Line(L"  \x1b[1m0\x1b[0m  Exit");
 
-    if (!s.mountedEntry.mountDir.empty()) {
-        Line(L"");
-        Line(L"  \x1b[33mMounted\x1b[0m  " + MountLabel(s) + L"  index " +
-             std::to_wstring(s.mountedEntry.index));
-        Detail(L"at " + s.mountedEntry.mountDir);
-    }
-
+    // No second copy of the mount fact down here: it is already named under the
+    // banner, where it cannot be missed or scrolled past.
     if (!s.catalog.empty()) {
         Line(L"");
         Detail(text::Format(L"%d full images in the catalogue", (int)s.catalog.size()));
@@ -412,8 +423,20 @@ void DrawLanguages(const Session& s) {
     Crumb(text::Widen(s.build.product) + L"  \x1b[90m/\x1b[0m  " + text::Widen(s.build.release) +
           L"  \x1b[90m/\x1b[0m  " + text::Widen(s.build.build + "  " + s.build.arch));
 
-    for (size_t i = 0; i < s.languages.size(); ++i) {
-        Numbered((int)i + 1, text::Widen(s.languages[i].label));
+    // Two columns so the 39 languages fit a stock console without scrolling.
+    // The left column carries the first half and the right the rest, keeping
+    // the numbering continuous so the two halves read as one list.
+    const size_t count = s.languages.size();
+    const size_t rows = (count + 1) / 2;
+    for (size_t row = 0; row < rows; ++row) {
+        std::wstring line = text::Format(L"  \x1b[1m%2d\x1b[0m  %-40s", (int)row + 1,
+                                         text::Widen(s.languages[row].label).c_str());
+        const size_t right = row + rows;
+        if (right < count) {
+            line += text::Format(L"  \x1b[1m%2d\x1b[0m  %s", (int)right + 1,
+                                 text::Widen(s.languages[right].label).c_str());
+        }
+        Line(line);
     }
     BackRow();
 }
@@ -519,7 +542,7 @@ void DrawMountIndexes(const Session& s) {
 
 void DrawMountActive(const Session& s) {
     BeginScreen(L"Mount \x1b[0m\x1b[90m> Image mounted");
-    Crumb(s.mountedEntry.imageFile);
+    Crumb(MountLabel(s));
 
     Line(L"  \x1b[90mIndex\x1b[0m    " + std::to_wstring(s.mountedEntry.index));
     Line(L"  \x1b[90mMode\x1b[0m     " + std::wstring(s.mountedEntry.readWrite ? L"read-write"
@@ -530,7 +553,7 @@ void DrawMountActive(const Session& s) {
     Line(L"");
     Line(L"  \x1b[1m1\x1b[0m  Unmount and save the changes");
     Line(L"  \x1b[1m2\x1b[0m  Unmount and throw the changes away");
-    Line(L"  \x1b[1m0\x1b[0m  Back");
+    Line(L"  \x1b[1m0\x1b[0m  Back to the main menu");
     Line(L"");
 }
 
@@ -544,7 +567,7 @@ void DrawDebloatCategory(const Session& s) {
         Detail(L"Debloat works on a mounted image so a bad removal can be thrown away.");
         Detail(L"Press 0 and use \"Mount / unmount image\" first.");
     } else {
-        Crumb(s.mountedEntry.imageFile + L"  index " + std::to_wstring(s.mountedEntry.index));
+        Crumb(MountLabel(s) + L"  index " + std::to_wstring(s.mountedEntry.index));
     }
 
     Line(L"");
@@ -594,11 +617,13 @@ void DrawDebloatList(const Session& s) {
 }
 
 // The plan a tier produced, shown in full before anything is touched. Long
-// lists stop at 30 rows and report the rest as a count.
+// lists stop at 30 rows and report the rest as a count. There is no numbered
+// row under the list: the plan screen asks the y/n question itself, so "back"
+// costs nothing more than answering n.
 void DrawDebloatPlan(const Session& s) {
     BeginScreen((std::wstring(L"Debloat \x1b[0m\x1b[90m> ") +
                  debloat::CategoryName(s.debCat) + L" > Confirm").c_str());
-    Crumb(s.mountedEntry.imageFile + L"  index " + std::to_wstring(s.mountedEntry.index));
+    Crumb(MountLabel(s) + L"  index " + std::to_wstring(s.mountedEntry.index));
 
     const size_t limit = 30;
     for (size_t i = 0; i < s.debPlan.size() && i < limit; ++i) {
@@ -612,8 +637,6 @@ void DrawDebloatPlan(const Session& s) {
     Line(L"  " + Count((long long)s.debPlan.size(), L"items") + L" will be changed:");
     Line(L"  the image is only rewritten when the mount is unmounted with save.");
     Line(L"");
-    Line(L"  \x1b[1m1\x1b[0m  " + std::wstring(debloat::ActionVerb(s.debCat)) + L" them");
-    BackRow();
 }
 
 // The run screen is a header only: the loop below it drives the progress bar,
@@ -621,7 +644,7 @@ void DrawDebloatPlan(const Session& s) {
 void DrawDebloatRun(const Session& s) {
     BeginScreen((std::wstring(L"Debloat \x1b[0m\x1b[90m> ") +
                  debloat::CategoryName(s.debCat) + L" > Running").c_str());
-    Crumb(s.mountedEntry.imageFile + L"  index " + std::to_wstring(s.mountedEntry.index));
+    Crumb(MountLabel(s) + L"  index " + std::to_wstring(s.mountedEntry.index));
     Line(L"  " + Count((long long)s.debPlan.size(), L"items") + L" queued.");
     Detail(L"Each step is logged with its exit code before the next one starts.");
     Line(L"");
@@ -681,6 +704,14 @@ std::wstring BuildLabel(const Session& s) {
     return out.empty() ? std::wstring(L"WINTER") : out;
 }
 
+// The file name of a chosen media ISO. The confirm screens name what a row is
+// for, not where it happens to live: a full path ran past the console edge and
+// wrapped, and the folder is already shown on the screen that picked the file.
+std::wstring MediaLabel(const std::wstring& path) {
+    const size_t cut = path.find_last_of(L"\\/");
+    return cut == std::wstring::npos ? path : path.substr(cut + 1);
+}
+
 // True for a path that ends in .iso, the only media a build can read.
 bool IsIsoPath(const std::wstring& path) {
     const std::string lower = text::Lower(text::Narrow(path));
@@ -725,11 +756,11 @@ void DrawIsoSource(const Session& s) {
 
 void DrawIsoPlan(const Session& s) {
     BeginScreen(L"Build ISO \x1b[0m\x1b[90m> Confirm");
-    Crumb(s.mountedEntry.imageFile + L"  index " + std::to_wstring(s.mountedEntry.index));
+    Crumb(MountLabel(s) + L"  index " + std::to_wstring(s.mountedEntry.index));
 
     const std::wstring label = BuildLabel(s);
     const std::wstring edition = s.mountName.empty() ? std::wstring(L"Windows") : s.mountName;
-    Line(L"  \x1b[90mSource\x1b[0m  " + s.isoMedia);
+    Line(L"  \x1b[90mSource\x1b[0m  " + MediaLabel(s.isoMedia));
     Line(L"  \x1b[90mMode\x1b[0m    " + std::wstring(ModeName(s.isoOptions.mode)));
     Line(L"  \x1b[90mImage\x1b[0m   " + edition);
     Line(L"  \x1b[90mLabel\x1b[0m   " + label);
@@ -746,12 +777,7 @@ void DrawIsoPlan(const Session& s) {
     if (have < need) {
         Warn(L"Not enough free space on that volume; the build would stop early.");
         Line(L"");
-        BackRow();
-        return;
     }
-
-    Line(L"  \x1b[1m1\x1b[0m  Build the ISO");
-    BackRow();
 }
 
 // Runs the build with one progress line per stage. The backend reports each
@@ -809,8 +835,10 @@ std::wstring DiskName(const usb::Disk& disk) {
     return L"disk " + std::to_wstring(disk.number) + L"  " + disk.model;
 }
 
-// The label the stick carries, from the source ISO's name so the result is
-// recognisable next to the media it came from.
+// The label the stick carries: the Windows version and the release the media is
+// for, so two sticks from different builds are told apart at a glance. A FAT32
+// volume label is capped at 11 characters, which is why the build number cannot
+// join them on the label itself; it stays in the name shown on screen.
 std::wstring LabelFromMedia(const std::wstring& media) {
     std::wstring raw = media;
     const size_t cut = raw.find_last_of(L"\\/");
@@ -819,16 +847,45 @@ std::wstring LabelFromMedia(const std::wstring& media) {
     if (dot != std::wstring::npos) raw = raw.substr(0, dot);
     if (raw.empty()) return L"WINTER";
 
-    std::wstring out;
-    for (wchar_t c : raw) {
-        if (out.size() >= 32) break;
-        if (c == L' ' || c == L'-' || c == L'.') {
-            if (!out.empty() && out.back() != L'_') out.push_back(L'_');
-        } else if ((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') ||
-                   (c >= L'a' && c <= L'z')) {
-            out.push_back((wchar_t)towupper(c));
-        }
+    const auto digit = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
+
+    // Build number: the first standalone run of five digits, as in "26300".
+    long long build = 0;
+    for (size_t i = 0; i + 5 <= raw.size(); ++i) {
+        bool run = true;
+        for (size_t k = 0; k < 5; ++k) run = run && digit(raw[i + k]);
+        if (!run) continue;
+        if (i > 0 && digit(raw[i - 1])) continue;
+        if (i + 5 < raw.size() && digit(raw[i + 5])) continue;
+        for (size_t k = 0; k < 5; ++k) build = build * 10 + (raw[i + k] - L'0');
+        break;
     }
+
+    // Release token: two digits, an H and the half, as in "26H2".
+    std::wstring release;
+    for (size_t i = 0; i + 4 <= raw.size(); ++i) {
+        if (!digit(raw[i]) || !digit(raw[i + 1])) continue;
+        if (raw[i + 2] != L'H' && raw[i + 2] != L'h') continue;
+        if (raw[i + 3] != L'1' && raw[i + 3] != L'2') continue;
+        if (i > 0 && digit(raw[i - 1])) continue;
+        release.push_back(raw[i]);
+        release.push_back(raw[i + 1]);
+        release.push_back(L'H');
+        release.push_back(raw[i + 3]);
+        break;
+    }
+    if (release.empty() && build > 0) release = std::to_wstring(build);
+
+    // The build alone names the version: 22000 and above is Windows 11.
+    std::wstring out = L"W";
+    if (build >= 22000) {
+        out += L"11";
+    } else if (build > 0) {
+        out += L"10";
+    }
+    if (!release.empty()) out += L"_" + release;
+
+    if (out.size() > 11) out.resize(11);
     while (!out.empty() && out.back() == L'_') out.pop_back();
     return out.empty() ? std::wstring(L"WINTER") : out;
 }
@@ -915,11 +972,11 @@ void DrawUsbDisk(const Session& s) {
 
 void DrawUsbPlan(const Session& s) {
     BeginScreen(L"Write USB \x1b[0m\x1b[90m> Confirm");
-    Crumb(s.mountedEntry.imageFile + L"  index " + std::to_wstring(s.mountedEntry.index));
+    Crumb(MountLabel(s) + L"  index " + std::to_wstring(s.mountedEntry.index));
 
     const std::wstring edition = s.mountName.empty() ? std::wstring(L"Windows") : s.mountName;
     Line(L"  \x1b[90mImage\x1b[0m   " + edition + L"   \x1b[90mfrom the live mount\x1b[0m");
-    Line(L"  \x1b[90mMedia\x1b[0m   " + s.usbMedia);
+    Line(L"  \x1b[90mMedia\x1b[0m   " + MediaLabel(s.usbMedia));
     Line(L"  \x1b[90mLabel\x1b[0m   " + s.usbPlan.label);
     Line(L"  \x1b[90mLayout\x1b[0m  " + std::wstring(LayoutName(s.usbPlan.layout)));
     Line(L"  \x1b[90mCopies\x1b[0m  the debloated image from the live mount");
@@ -938,8 +995,6 @@ void DrawUsbPlan(const Session& s) {
 
     Line(L"  \x1b[1;31mEverything on this disk is erased.\x1b[0m");
     Line(L"");
-    Line(L"  \x1b[1m1\x1b[0m  Erase the disk and write the stick");
-    BackRow();
 }
 
 // Joins the two halves of a stick: the media tree from the chosen ISO, and the
@@ -973,11 +1028,12 @@ bool StageUsbTree(Session& s, std::string& error) {
         if (lower.rfind(L"install.", 0) == 0) fs::RemoveFile(paths::Join(sources, file));
     }
 
-    isobuild::Options options;
-    options.imageName = s.mountName;
-    options.imageDesc = s.mountDesc;
-    if (!isobuild::CaptureMedia(s.mountedEntry.mountDir, paths::Join(sources, L"install.wim"),
-                                options, error)) {
+    // Export from the mounted image rather than capturing the mount folder.
+    // The folder is a forest of sparse files whose data lives in the backing
+    // image, so a capture of it writes holes and a 750 MB "image" that installs
+    // nothing. Export reads the image itself, which holds the real payload.
+    const std::wstring target = paths::Join(sources, L"install.wim");
+    if (!isobuild::ExportMedia(s.mountedEntry.imageFile, s.mountedEntry.index, target, error)) {
         return false;
     }
 
@@ -990,7 +1046,7 @@ void RunUsbWrite(Session& s) {
     ClearScreen();
     Banner();
     Head(L"Write USB \x1b[0m\x1b[90m> Writing");
-    Crumb(DiskName(s.usbTarget));
+    Crumb(MountLabel(s) + L" to " + DiskName(s.usbTarget));
 
     std::string error;
     bool ok = false;
@@ -1158,7 +1214,7 @@ int RunCleanup(Session& s) {
     Detail(L"Every one of them is rebuilt or re-downloaded the next time it is needed.");
     Line(L"");
 
-    if (!Confirm(L"Delete everything in " + root + L"? Type yes to continue: ")) {
+    if (!Confirm(L"Delete everything in " + root + L"?")) {
         Blank();
         Detail(L"Nothing was deleted.");
         Blank();
@@ -1309,12 +1365,20 @@ void RunDownload(Session& s, const uup::KeyName& language, const uup::KeyName& e
     Line(L"");
     Line(L"  Downloading ...");
 
-    auto onFile = [](int index, int total, const std::string& name) {
-        ProgressDone();
-        Detail(text::Format(L"[%d/%d] %s", index + 1, total, text::Widen(name).c_str()));
+    // One row for the whole run, the same shape as debloat: a Detail line per
+    // package scrolled the console and pushed the counters off screen. The
+    // engine takes plain function pointers, so the counters live outside the
+    // lambdas and are shared through static storage.
+    static int fileIndex = 0;
+    static int fileTotal = 0;
+    static std::wstring fileLabel;
+    auto onFile = [](int index, int total, const std::string& /*name*/) {
+        fileIndex = index + 1;
+        fileTotal = total;
+        fileLabel = text::Format(L"%d / %d files", fileIndex, fileTotal);
     };
     auto onBytes = [](long long done, long long total) {
-        Progress(done, total, L"downloading");
+        Progress(done, total, fileLabel.empty() ? std::wstring(L"downloading") : fileLabel);
     };
 
     // Signed links expire within minutes, so the engine asks for a new list
@@ -1982,7 +2046,10 @@ int Run() {
                 session.mountName = label;
                 session.mountDesc = text::Widen(
                     chosen.description.empty() ? chosen.name : chosen.description);
-                session.screen = Screen::MountActive;
+                // Mounting is the end of this flow, not a step in it: the image
+                // is now live and every entry from here works on it, so the
+                // menu comes back rather than a screen that only offers unmount.
+                session.screen = Screen::Main;
                 break;
             }
 
@@ -2057,7 +2124,7 @@ int Run() {
                 Banner();
                 Head(L"Debloat \x1b[0m\x1b[90m> Reading the image");
                 Crumb(std::wstring(debloat::CategoryName(session.debCat)) + L" from " +
-                      session.mountedEntry.mountDir);
+                      MountLabel(session));
                 Line(L"  Asking DISM what this image carries ...");
                 Line(L"");
 
@@ -2185,22 +2252,17 @@ int Run() {
                 }
                 DrawDebloatPlan(session);
 
-                int choice = -1;
-                if (!Ask(0, 1, choice)) return Finish(session, 0);
-                if (choice == 0) {
-                    session.screen = session.debCustom ? Screen::DebloatList : Screen::DebloatTier;
-                    break;
-                }
-
-                // The confirm names the exact target and the exact effect.
+                // The question names the exact target and the exact effect, and
+                // is the only thing on the row: a numbered row above it asked
+                // the same question twice.
                 const std::wstring question =
                     std::wstring(debloat::ActionVerb(session.debCat)) +
                     text::Format(L" %d items from ", (int)session.debPlan.size()) +
-                    session.mountedEntry.imageFile + L" index " +
+                    MountLabel(session) + L" index " +
                     std::to_wstring(session.mountedEntry.index) + L" ?";
                 if (!Confirm(question)) {
                     session.debPlan.clear();
-                    session.screen = Screen::Main;
+                    session.screen = session.debCustom ? Screen::DebloatList : Screen::DebloatTier;
                     break;
                 }
 
@@ -2365,24 +2427,22 @@ int Run() {
 
                 DrawIsoPlan(session);
 
-                int choice = -1;
-                if (!Ask(0, 1, choice)) return Finish(session, 0);
-                if (choice == 0) {
+                if (fs::FreeSpace(paths::Iso()) < isobuild::RequiredSpace(session.isoCheck.bytes)) {
+                    Warn(L"Not enough free space; the build would stop early.");
+                    Blank();
+                    Pause();
                     session.isoCheck = isobuild::Preflight();
                     session.screen = Screen::Main;
                     break;
                 }
 
-                if (fs::FreeSpace(paths::Iso()) < isobuild::RequiredSpace(session.isoCheck.bytes)) {
-                    Warn(L"Not enough free space; the build would stop early.");
-                    Blank();
-                    Pause();
-                    break;
-                }
-
+                // The build is gated by the y/n question itself, the same shape
+                // as every other destructive step. There is no row to press
+                // first, so back costs nothing more than answering n.
                 // The confirm names the exact source and the exact file written.
                 const std::wstring question =
-                    L"Build " + BuildLabel(session) + L".iso from " + session.isoMedia + L" ?";
+                    L"Build " + BuildLabel(session) + L".iso from " +
+                    MediaLabel(session.isoMedia) + L" ?";
                 if (!Confirm(question)) {
                     session.isoCheck = isobuild::Preflight();
                     session.screen = Screen::Main;
@@ -2537,24 +2597,28 @@ int Run() {
             case Screen::UsbPlan: {
                 DrawUsbPlan(session);
 
-                int choice = -1;
-                if (!Ask(0, 1, choice)) return Finish(session, 0);
-                if (choice == 0) {
-                    session.screen = Screen::Main;
+                // The erase gate is the y/n question itself. There is no row to
+                // press first, so "back" costs nothing more than answering n,
+                // and the sentence that gets confirmed is the one on screen.
+                if (session.usbPlan.need + (16LL * 1024 * 1024) > session.usbTarget.bytes) {
+                    Pause();
+                    session.screen = Screen::UsbDisk;
                     break;
                 }
 
-                // The gate names the exact disk, its size and its model, because
-                // the erase is irreversible and the number alone is easy to
-                // misread.
-                const std::wstring question =
-                    L"Erase " + DiskName(session.usbTarget) + L", " +
-                    text::HumanBytes(session.usbTarget.bytes) + L", and write " +
-                    session.usbPlan.label + L" to it?";
-                if (!Confirm(question)) {
-                    Warn(L"Nothing was written.");
-                    session.screen = Screen::Main;
-                    break;
+                {
+                    // The gate names the exact disk, its size and its model,
+                    // because the erase is irreversible and the number alone is
+                    // easy to misread.
+                    const std::wstring question =
+                        L"Erase " + DiskName(session.usbTarget) + L", " +
+                        text::HumanBytes(session.usbTarget.bytes) + L", and write " +
+                        session.usbPlan.label + L" to it?";
+                    if (!Confirm(question)) {
+                        Warn(L"Nothing was written.");
+                        session.screen = Screen::Main;
+                        break;
+                    }
                 }
 
                 RunUsbWrite(session);

@@ -259,6 +259,20 @@ void PhaseProgress(long long done, long long total, const std::wstring& text) {
                           text);
 }
 
+void PhaseCount(long long done, long long total, const std::wstring& text) {
+    if (total <= 0) {
+        PhaseLine(text);
+        return;
+    }
+    if (done < 0) done = 0;
+    if (done > total) done = total;
+    const double ratio = (double)done / (double)total;
+    DrawProgressWithLabel(text::Format(L"  %s  [%s] %5.1f%%  %lld / %lld steps  ",
+                                       ElapsedClock().c_str(), Bar(ratio).c_str(),
+                                       ratio * 100.0, done, total),
+                          text);
+}
+
 void PhaseDone() {
     g_phaseStart = 0;
     ProgressDone();
@@ -371,8 +385,11 @@ bool Confirm(const std::wstring& question) {
     // targets such as a long image path plus an index number are wider than a
     // console row, and gluing the prompt to them wrapped the line mid-sentence.
     Line(L"  " + question);
-    const std::wstring answer = ReadLine(L"  Type yes to continue: ");
-    return text::IEquals(text::Narrow(text::Trim(answer)), "yes");
+    const std::wstring answer = ReadLine(L"  Continue? [y/N] ");
+    const std::string typed = text::Narrow(text::Trim(answer));
+    // y and yes are the same answer; anything else, including an empty line, is
+    // a no. The long "type yes" form made every confirmation a spelling test.
+    return text::IEquals(typed, "y") || text::IEquals(typed, "yes");
 }
 
 void Pause(const std::wstring& message) {
