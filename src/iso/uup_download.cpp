@@ -150,9 +150,14 @@ bool Aria2Pass(const std::vector<Package>& pending, const std::wstring& dir, std
         L"--no-conf",
         L"--continue=true",
         L"--check-integrity=true",
-        L"--max-concurrent-downloads=4",
-        L"--max-connection-per-server=8",
-        L"--min-split-size=4M",
+        // The ceiling here is Microsoft's CDN, not this side, so the settings
+        // favour many parallel requests: sixteen connections per file and eight
+        // files at once keeps a fast line busy without splitting a small file
+        // into more pieces than it has bytes.
+        L"--max-concurrent-downloads=16",
+        L"--max-connection-per-server=32",
+        L"--split=32",
+        L"--min-split-size=1M",
         L"--file-allocation=none",
         L"--auto-file-renaming=false",
         L"--allow-overwrite=true",

@@ -280,6 +280,57 @@ bool CaptureMedia(const std::wstring& mountDir, const std::wstring& target,
     return CaptureMount(wimlib, mountDir, target, name.c_str(), desc.c_str(), error);
 }
 
+// Exports the serviced image straight from the file it was mounted from.
+//
+// A DISM mount folder is a tree of sparse files: the data lives in the backing
+// image, and the folder mostly records where each hole belongs. Capturing that
+// folder therefore copies the holes and produces a wim the size of the empty
+// space. Exporting reads the image itself, so the result carries every byte
+// that was ever serviced into it.
+bool ExportMedia(const std::wstring& imageFile, int index, const std::wstring& target,
+                 std::string& error) {
+    if (!fs::FileExists(imageFile)) {
+        error = "the image this mount came from is no longer on disk";
+        return false;
+    }
+
+    std::string toolError;
+    const std::wstring tools = ToolDir(toolError);
+    if (tools.empty()) {
+        error = toolError;
+        return false;
+    }
+    const std::wstring wimlib = Tool(tools, L"wimlib-imagex.exe", toolError);
+    if (wimlib.empty()) {
+        error = toolError;
+        return false;
+    }
+
+    fs::RemoveFile(target);
+    // `all` keeps every index the source carries, which is what setup expects
+    // from retail media. A single-index source exports identically either way.
+    const std::vector<std::wstring> args = {
+        L"export", imageFile, L"all", target,
+        L"--compress=LZX",
+        L"--check",
+        L"--threads=0",
+    };
+    (void)index;
+    log::Step(L"usb: export image", 0, imageFile);
+    const proc::Result result = proc::Run(wimlib, args, std::wstring(), true);
+    if (result.exitCode != 0) {
+        error = text::Narrow(proc::ErrorTail(result.stdoutText + result.stderrText, 8));
+        log::Step(L"usb: export image", 1, imageFile);
+        return false;
+    }
+    if (!fs::FileExists(target)) {
+        error = "the export produced no image";
+        return false;
+    }
+    log::Step(L"usb: export image", 0, text::HumanBytes(fs::Size(target)));
+    return true;
+}
+
 Preflight Inspect(const std::wstring& mediaIso) {
     Preflight out;
     if (!fs::FileExists(mediaIso)) {

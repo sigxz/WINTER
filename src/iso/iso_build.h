@@ -95,4 +95,11 @@ bool UnpackMedia(const std::wstring& mediaIso, const std::wstring& outDir, std::
 bool CaptureMedia(const std::wstring& mountDir, const std::wstring& target,
                   const Options& options, std::string& error);
 
+// Exports the serviced image from the file it was mounted from. Preferred over
+// CaptureMedia for media meant to be written to a stick: a mount folder holds
+// sparse files whose holes capture as nothing, while the backing image holds
+// the real data.
+bool ExportMedia(const std::wstring& imageFile, int index, const std::wstring& target,
+                 std::string& error);
+
 }  // namespace winter::isobuild

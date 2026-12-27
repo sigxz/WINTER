@@ -102,13 +102,39 @@ std::wstring CmdExe() { return paths::Join(L"C:\\Windows\\System32", L"cmd.exe")
 struct ConvertWatch {
     std::mutex lock;
     std::wstring step;        // phase named by the converter's own output
+    int stage = 0;            // how far along the ordered stage list we are
     std::string tail;         // last lines, shown when the run fails
     std::wstring runtime;     // workspace holding ISOFOLDER and the created ISO
     volatile LONG stop = 0;
 };
 
+// The converter's phases, in the order it announces them, so the live line can
+// say "3 / 8 steps" instead of a step name with no sense of how far along it is.
+const wchar_t* const kStages[] = {
+    L"reading the package set",
+    L"expanding the media tree",
+    L"adding .NET to the image",
+    L"applying updates to the image",
+    L"servicing the boot image",
+    L"compressing the image",
+    L"authoring the ISO",
+    L"cleaning up the image",
+};
+const int kStageCount = (int)(sizeof(kStages) / sizeof(kStages[0]));
+
+int StageIndex(const std::wstring& step) {
+    for (int i = 0; i < kStageCount; ++i) {
+        if (step == kStages[i]) return i;
+    }
+    return -1;
+}
+
 // Steps the converter announces as plain text. Anything else is ignored on
 // purpose: the UI chatter of the script would only fight the live line.
+//
+// The stage index only ever moves forward: the converter repeats many of
+// these lines (once per package it services), and a later repeat of an early
+// line must not make the counter walk backwards.
 void SinkLine(void* ctx, const std::string& line) {
     auto* watch = static_cast<ConvertWatch*>(ctx);
     const std::string low = text::Lower(line);
@@ -119,14 +145,14 @@ void SinkLine(void* ctx, const std::string& line) {
         const wchar_t* step;
     };
     static const Marker markers[] = {
-        {"creating iso", L"authoring the ISO"},
-        {"wimlib", L"compressing the image"},
-        {"boot.wim", L"servicing the boot image"},
-        {"add-package", L"applying updates to the image"},
-        {"netfx3", L"adding .NET to the image"},
-        {"extracting", L"expanding the media tree"},
-        {"cleanup", L"cleaning up the image"},
         {"detecting uup", L"reading the package set"},
+        {"extracting", L"expanding the media tree"},
+        {"netfx3", L"adding .NET to the image"},
+        {"add-package", L"applying updates to the image"},
+        {"boot.wim", L"servicing the boot image"},
+        {"wimlib", L"compressing the image"},
+        {"creating iso", L"authoring the ISO"},
+        {"cleanup", L"cleaning up the image"},
     };
 
     std::lock_guard<std::mutex> guard(watch->lock);
@@ -136,10 +162,12 @@ void SinkLine(void* ctx, const std::string& line) {
     }
 
     for (const Marker& marker : markers) {
-        if (low.find(marker.needle) != std::string::npos) {
-            watch->step = marker.step;
-            break;
-        }
+        if (low.find(marker.needle) == std::string::npos) continue;
+        const int stage = StageIndex(marker.step);
+        if (stage < 0) continue;
+        if (stage > watch->stage) watch->stage = stage;
+        watch->step = marker.step;
+        break;
     }
 }
 
@@ -199,11 +227,19 @@ DWORD WINAPI WatchProc(LPVOID param) {
             ui::PhaseProgress(size, 0, label);
         } else {
             std::wstring step;
+            int stage = 0;
             {
                 std::lock_guard<std::mutex> guard(watch->lock);
                 step = watch->step;
+                stage = watch->stage;
             }
-            ui::PhaseLine(step.empty() ? std::wstring(L"preparing the media tree") : step);
+            if (step.empty()) {
+                ui::PhaseLine(L"preparing the media tree");
+            } else {
+                // A known stage counts; an unfamiliar one still gets the clock
+                // and its name rather than a bar that would have to guess.
+                ui::PhaseCount(stage + 1, kStageCount, step);
+            }
         }
         Sleep(400);
     }
