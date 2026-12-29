@@ -29,6 +29,10 @@ struct Item {
     bool core = false;      // never touched by a rule-driven tier
     bool security = false;  // kept by tier 2 as well
     bool safeBloat = false; // tier 1 takes it
+    // Kept on purpose even at the widest tier. Store and App Installer are the
+    // only routes back to an app the image no longer carries, so removing them
+    // would leave a machine that cannot install a package at all.
+    bool keep = false;
     // OneDrive is not only an appx: on many images it is just Setup.exe copied
     // into System32 by OOBE, with no provisioned package at all. Such an item
     // carries no `id`, and Apply clears the binaries instead of calling DISM.
@@ -51,6 +55,46 @@ bool ParseSelection(const std::wstring& raw, size_t count, std::vector<size_t>& 
 // Removes or disables one item. Single-item so the caller can show progress and
 // name the exact package that failed.
 bool Apply(Category category, const std::wstring& mountDir, const Item& item, std::string& error);
+
+// One leftover a consumer app leaves behind: the shell hook, the policy
+// template, the toast artwork and the phone resume plumbing all outlive their
+// package, and DISM never reports them. Kept as image-relative paths because
+// they are removed from the image file, never from a live mount: DISM holds
+// those files open and refuses the delete with access denied.
+struct Leftover {
+    std::wstring path;   // image-relative, as in Windows\SystemApps\...
+    std::wstring label;  // what the screen calls it
+};
+
+std::vector<Leftover> LeftoverTargets();
+
+// The OneDrive installer Windows copies into the system folders on the first
+// sign in. Kept apart from the leftovers above because it is only cleared when
+// OneDrive itself is in the plan, and because it is the one entry that is not
+// a package at all on some images.
+std::vector<Leftover> OneDriveTargets();
+
+inline constexpr const wchar_t* kStripLabel = L"app leftovers";
+
+// The registry switches behind "apps installed themselves". A stock image
+// carries none of the consumer appx packages: Windows stages them after
+// install, from first logon and from the Content Delivery Manager, on both the
+// machine hive and every new profile. Removing packages therefore cannot stop
+// it, while these values do. Written into the mounted image so the stick
+// carries them before Setup ever runs.
+bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& applied,
+                     std::vector<std::wstring>& failed);
+
+inline constexpr const wchar_t* kStagingLabel = L"app staging";
+
+// Detaches any hive this program may have left attached to the image. A left
+// behind hive holds the mounted SOFTWARE file open, and every DISM command on
+// that mount then fails with "Error: 32" and no explanation. Run before a read.
+void DetachStrayHives();
+
+// The release the image is for, read from its own registry ("26H2"). False
+// when the hive cannot be read, so the caller can fall back to a file name.
+bool ReleaseToken(const std::wstring& mountDir, std::wstring& out);
 
 const wchar_t* CategoryName(Category category);
 const wchar_t* ActionVerb(Category category);

@@ -187,25 +187,14 @@ const char* const kRuntimeApps[] = {
 // that only half applied can be run again.
 bool IsOneDriveApp(const std::string& stem) { return Begins(stem, "microsoft.onedrivesync"); }
 
-// Every place an image can keep the OneDrive installer. Removing the appx alone
-// leaves these behind, and the first sign-in runs them and brings OneDrive back.
-std::vector<std::wstring> OneDriveBinaries(const std::wstring& mountDir) {
-    std::vector<std::wstring> found;
-    const wchar_t* const names[] = {
-        L"Windows\\System32\\OneDriveSetup.exe",
-        L"Windows\\SysWOW64\\OneDriveSetup.exe",
-        L"Windows\\System32\\OneDrive.exe",
-        L"Windows\\SysWOW64\\OneDrive.exe",
-    };
-    for (const wchar_t* name : names) {
-        const std::wstring path = mountDir + L"\\" + name;
-        if (fs::FileExists(path)) found.push_back(path);
-    }
-    return found;
-}
-
+// Read from the mount, which is safe: this is a query, not a delete. The
+// target list itself lives with the other leftovers, because the UI strips it
+// from the saved image rather than deleting it here.
 bool OneDrivePresent(const std::wstring& mountDir) {
-    return !OneDriveBinaries(mountDir).empty();
+    for (const Leftover& leftover : OneDriveTargets()) {
+        if (fs::FileExists(mountDir + L"\\" + leftover.path)) return true;
+    }
+    return false;
 }
 
 // ---------------------------- package rules ----------------------------
@@ -439,6 +428,11 @@ bool Inventory(Category category, const std::wstring& mountDir, std::vector<Item
                std::string& error) {
     out.clear();
 
+    // A hive left attached by an earlier run keeps the mounted SOFTWARE file
+    // open, and DISM answers "Error: 32" without naming it. Clearing them first
+    // costs nothing when there are none.
+    DetachStrayHives();
+
     std::vector<std::wstring> args = {L"/Image:" + mountDir};
     switch (category) {
         case Category::Apps:
@@ -481,6 +475,10 @@ bool Inventory(Category category, const std::wstring& mountDir, std::vector<Item
                     item.core = !item.oneDrive && IsAppCore(stem);
                     item.safeBloat = AnyBegins(stem, kSafeBloatApps);
                     item.security = Contains(stem, "sechealth") || Contains(stem, "defender");
+                    // App Installer is winget. It is the one route back to a
+                    // package the image no longer carries, so no tier removes
+                    // it; Store goes with the rest of the consumer payload.
+                    item.keep = Begins(stem, "microsoft.desktopappinstaller");
                     usable = true;
                 }
             } break;
@@ -585,7 +583,7 @@ bool Inventory(Category category, const std::wstring& mountDir, std::vector<Item
 std::vector<Item> Plan(Category category, Tier tier, const std::vector<Item>& present) {
     std::vector<Item> out;
     for (const Item& item : present) {
-        if (item.core) continue;
+        if (item.core || item.keep) continue;
 
         bool take = false;
         switch (category) {
@@ -691,15 +689,14 @@ bool Apply(Category category, const std::wstring& mountDir, const Item& item, st
     // than allowed to fail the item.
     std::wstring oneDriveDetail;
     if (item.oneDrive) {
-        const std::vector<std::wstring> binaries = OneDriveBinaries(mountDir);
-        for (const std::wstring& path : binaries) {
-            if (!fs::RemoveFile(path)) {
-                error = "cannot delete " + text::Narrow(path);
-                log::Step(L"debloat: " + item.label, 1, text::Widen(error));
-                return false;
-            }
+        int found = 0;
+        for (const Leftover& leftover : OneDriveTargets()) {
+            if (fs::FileExists(mountDir + L"\\" + leftover.path)) ++found;
         }
-        oneDriveDetail = text::Format(L"%d binaries removed", (int)binaries.size());
+        // Not deleted here on purpose: DISM keeps these files open, so the
+        // delete would fail with access denied and fail the whole item. The
+        // caller strips them from the image file when the mount is saved.
+        oneDriveDetail = std::to_wstring(found) + L" binaries go with the image strip";
     }
 
     std::vector<std::wstring> args = {L"/Image:" + mountDir};
@@ -738,4 +735,272 @@ bool Apply(Category category, const std::wstring& mountDir, const Item& item, st
     return true;
 }
 
+// ------------------------------ hive guard ------------------------------
+
+std::wstring RegExe() {
+    wchar_t buffer[MAX_PATH] = {};
+    if (GetSystemDirectoryW(buffer, MAX_PATH) == 0) return L"C:\\Windows\\system32\\reg.exe";
+    return std::wstring(buffer) + L"\\reg.exe";
+}
+
+proc::Result RunReg(const std::vector<std::wstring>& args) {
+    return proc::Run(RegExe(), args, std::wstring(), true);
+}
+
+// Hives this program attaches are named so they can be found again. A hive
+// left attached by a killed run keeps its file open, and DISM then fails every
+// command on the mount with a bare "Error: 32" that never names the cause.
+// Detaching them before a read turns that mystery into nothing at all.
+const wchar_t* const kTransientRoots[] = {
+    L"HKLM\\WINTER_STAGING_SW", L"HKLM\\WINTER_STAGING_USER", L"HKLM\\WINT_SW",
+    L"HKLM\\WINT_USR",          L"HKU\\WINTER_STAGING_SW",    L"HKU\\WINTER_STAGING_USER",
+};
+
+void DetachStrayHives() {
+    for (const wchar_t* key : kTransientRoots) {
+        if (RunReg({L"unload", key}).exitCode == 0) {
+            log::Step(L"debloat: detached stray hive", 0, key);
+        }
+    }
+}
+
+// ------------------------------ release tag -----------------------------
+
+// The release the image is for, as the image's own registry states it. Retail
+// media says 24H2 or 26H2 in DisplayVersion, and nothing in a file name is as
+// reliable: files get renamed, and a servicing-only image carries no token at
+// all. False when the hive cannot be read, so the caller can fall back.
+bool ReleaseToken(const std::wstring& mountDir, std::wstring& out) {
+    out.clear();
+    const std::wstring software = mountDir + L"\\Windows\\System32\\config\\SOFTWARE";
+    if (!fs::FileExists(software)) return false;
+
+    const std::wstring key = L"HKLM\\WINT_PROBE";
+    DetachStrayHives();
+    (void)RunReg({L"unload", key});
+    if (RunReg({L"load", key, software}).exitCode != 0) return false;
+
+    const proc::Result queried =
+        RunReg({L"query", key + L"\\Microsoft\\Windows NT\\CurrentVersion", L"/v",
+                L"DisplayVersion"});
+    (void)RunReg({L"unload", key});
+    if (queried.exitCode != 0) return false;
+
+    // Output is "Value    REG_SZ    26H2" on one line.
+    for (const std::string& line : Lines(queried.stdoutText)) {
+        const size_t tag = line.find("REG_SZ");
+        if (tag == std::string::npos) continue;
+        const std::string value = Trim(line.substr(tag + 6));
+        if (value.empty()) continue;
+        out = text::Widen(value);
+        return true;
+    }
+    return false;
+}
+
+// --------------------------- leftover stripping ---------------------------
+
+// Everything a consumer app leaves behind once its provisioned package is
+// removed: the shell hook, the policy template, the toast artwork and the phone
+// resume plumbing. These are not packages, so DISM never reports them, and an
+// image that looks clean by package count still shows Game Bar, Phone Link and
+// Store entries in the UI.
+namespace {
+struct Target {
+    const wchar_t* path;
+    bool tree;
+    const wchar_t* label;
+};
+}  // namespace
+
+std::vector<Leftover> LeftoverTargets() {
+    static const Target kTargets[] = {
+        {L"Windows\\SystemApps\\Microsoft.XboxGameCallableUI_cw5n1h2txyewy", true,
+         L"game bar shell hook"},
+        {L"Windows\\PolicyDefinitions\\WindowsStore.admx", false, L"store policy"},
+        {L"Windows\\PolicyDefinitions\\en-US\\WindowsStore.adml", false, L"store policy text"},
+        {L"Windows\\SystemResources\\Windows.SystemToast.Calling", true,
+         L"phone toast artwork"},
+        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResume", true,
+         L"phone resume"},
+        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResume.exe", false,
+         L"phone resume host"},
+        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResumeTaskbarExtensionsUX.dll",
+         false, L"phone resume taskbar"},
+        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResumeView.dll", false,
+         L"phone resume view"},
+        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\PcToPhoneResumeAppList.json",
+         false, L"phone resume list"},
+    };
+
+    std::vector<Leftover> out;
+    for (const Target& target : kTargets) {
+        out.push_back({target.path, target.label});
+    }
+    return out;
+}
+
+// Every place an image can keep the OneDrive installer. Removing the appx alone
+// leaves these behind, and the first sign-in runs them and brings OneDrive back.
+// Image-relative like the leftovers above, and cleared the same way, on the
+// saved image file: DISM holds the copies in a live mount open.
+std::vector<Leftover> OneDriveTargets() {
+    static const Target kTargets[] = {
+        {L"Windows\\System32\\OneDriveSetup.exe", false, L"onedrive setup"},
+        {L"Windows\\SysWOW64\\OneDriveSetup.exe", false, L"onedrive setup wow64"},
+        {L"Windows\\System32\\OneDrive.exe", false, L"onedrive"},
+        {L"Windows\\SysWOW64\\OneDrive.exe", false, L"onedrive wow64"},
+    };
+    std::vector<Leftover> out;
+    for (const Target& target : kTargets) {
+        out.push_back({target.path, target.label});
+    }
+    return out;
+}
+
+// --------------------------- app staging block ---------------------------
+
+namespace {
+
+struct RegValue {
+    const wchar_t* name;
+    const wchar_t* type;
+    const wchar_t* data;
+};
+
+// Everything Windows reads before it stages an app. Off by default; a stock
+// image carries none of the consumer appx packages, so these switches are the
+// only thing that actually stops the apps appearing after install.
+const RegValue kConsumer[] = {
+    {L"SilentInstalledAppsEnabled", L"REG_DWORD", L"0"},
+    {L"PreInstalledAppsEnabled", L"REG_DWORD", L"0"},
+    {L"OemPreInstalledAppsEnabled", L"REG_DWORD", L"0"},
+    {L"ContentDeliveryAllowed", L"REG_DWORD", L"0"},
+    {L"SubscribedContent-338387Enabled", L"REG_DWORD", L"0"},
+    {L"SubscribedContent-338388Enabled", L"REG_DWORD", L"0"},
+    {L"SubscribedContent-338389Enabled", L"REG_DWORD", L"0"},
+    {L"SubscribedContent-338393Enabled", L"REG_DWORD", L"0"},
+    {L"SubscribedContent-353694Enabled", L"REG_DWORD", L"0"},
+    {L"SubscribedContent-353696Enabled", L"REG_DWORD", L"0"},
+    {L"SubscribedContent-310093Enabled", L"REG_DWORD", L"0"},
+    {L"SoftLandingEnabled", L"REG_DWORD", L"0"},
+    {L"RotatingLockScreenEnabled", L"REG_DWORD", L"0"},
+    {L"RotatingLockScreenOverlayEnabled", L"REG_DWORD", L"0"},
+    {L"SystemPaneSuggestionsEnabled", L"REG_DWORD", L"0"},
+};
+
+const RegValue kConsumerPolicy[] = {
+    {L"DisableWindowsConsumerFeatures", L"REG_DWORD", L"1"},
+    {L"DisableConsumerAccountStateContent", L"REG_DWORD", L"1"},
+    {L"DisableCloudOptimizedContent", L"REG_DWORD", L"1"},
+    {L"DisableSoftLanding", L"REG_DWORD", L"1"},
+};
+
+const RegValue kStorePolicy[] = {
+    {L"AutoDownload", L"REG_DWORD", L"2"},
+};
+
+// Writes one group of values under an already-collected hive key.
+// Returns the count that did not land.
+int WriteValues(const std::wstring& keyRoot, const std::wstring& subKey,
+                const RegValue* values, size_t count, const wchar_t* label) {
+    int bad = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const std::wstring key = keyRoot + L"\\" + subKey;
+        const proc::Result added =
+            RunReg({L"add", key, L"/v", values[i].name, L"/t", values[i].type,
+                    L"/d", values[i].data, L"/f"});
+        if (added.exitCode != 0) {
+            ++bad;
+            log::Step(std::wstring(L"debloat: staging ") + label, added.exitCode, values[i].name);
+        }
+    }
+    return bad;
+}
+
+// Attaches one hive file, hands it to `write`, then detaches it. The detach
+// happens even when a write failed: a hive left attached makes the image
+// unsaveable, which would hide the original failure behind a worse one.
+template <typename Write>
+bool WithHive(const std::wstring& hiveFile, const std::wstring& loadKey,
+              const wchar_t* label, Write write, bool& anyChange) {
+    if (!fs::FileExists(hiveFile)) return true;  // no such profile, nothing to do
+
+    (void)RunReg({L"unload", loadKey});  // stale attachment from a killed run
+    const proc::Result loaded = RunReg({L"load", loadKey, hiveFile});
+    if (loaded.exitCode != 0) {
+        log::Step(std::wstring(L"debloat: staging ") + label, loaded.exitCode, hiveFile);
+        return false;
+    }
+
+    const int bad = write(loadKey);
+    const proc::Result unloaded = RunReg({L"unload", loadKey});
+    if (unloaded.exitCode != 0) {
+        log::Step(std::wstring(L"debloat: staging ") + label, unloaded.exitCode,
+                  L"hive still attached");
+        return false;
+    }
+    if (bad == 0) anyChange = true;
+    return bad == 0;
+}
+
+}  // namespace
+
+bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& applied,
+                     std::vector<std::wstring>& failed) {
+    applied.clear();
+    failed.clear();
+
+    // A mounted SOFTWARE hive starts at Microsoft and Policies, so the machine
+    // keys carry no extra prefix. A user hive starts at Software, so the same
+    // settings live one level deeper there.
+    const std::wstring machineKey = L"Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
+    const std::wstring userKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
+    const std::wstring software = mountDir + L"\\Windows\\System32\\config\\SOFTWARE";
+
+    bool any = false;
+    const bool machine =
+        WithHive(
+            software, L"HKLM\\WINTER_STAGING_SW", L"app install switches",
+            [&](const std::wstring& root) {
+                int bad = WriteValues(root, machineKey, kConsumer,
+                                      sizeof(kConsumer) / sizeof(kConsumer[0]), L"app install");
+                bad += WriteValues(root, L"Policies\\Microsoft\\Windows\\CloudContent",
+                                   kConsumerPolicy,
+                                   sizeof(kConsumerPolicy) / sizeof(kConsumerPolicy[0]),
+                                   L"consumer policy");
+                bad += WriteValues(root, L"Policies\\Microsoft\\WindowsStore", kStorePolicy,
+                                   sizeof(kStorePolicy) / sizeof(kStorePolicy[0]),
+                                   L"store auto install");
+                return bad;
+            },
+            any);
+    (machine ? applied : failed).push_back(L"app install switches");
+    log::Step(L"debloat: staging machine hive", machine ? 0 : 1, machineKey);
+
+    // Every profile the image carries, not just one: a multi-user image keeps a
+    // separate hive per account, and a single missed one keeps staging apps.
+    const std::wstring users = mountDir + L"\\Users";
+    for (const std::wstring& name : fs::ListDirs(users)) {
+        const std::wstring hive = users + L"\\" + name + L"\\NTUSER.DAT";
+        if (!fs::FileExists(hive)) continue;
+        const std::wstring label = name == L"Default" ? L"new profile app install"
+                                                      : (name + L" app install");
+        bool changed = false;
+        const bool ok = WithHive(
+            hive, L"HKLM\\WINTER_STAGING_USER", label.c_str(),
+            [&](const std::wstring& root) {
+                return WriteValues(root, userKey, kConsumer,
+                                   sizeof(kConsumer) / sizeof(kConsumer[0]), L"app install");
+            },
+            changed);
+        (ok ? applied : failed).push_back(label);
+        log::Step(std::wstring(L"debloat: staging ") + label, ok ? 0 : 1, hive);
+    }
+
+    (void)any;
+    return failed.empty();
+}
+
 }  // namespace winter::debloat
+
