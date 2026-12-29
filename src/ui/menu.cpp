@@ -1,5 +1,7 @@
 #include "ui/menu.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -61,6 +63,8 @@ struct Session {
     std::wstring mountOrigin;              // what the user picked, before ISO unpacking
     std::wstring mountName;                // index name of the mounted image
     std::wstring mountDesc;                // index description, when one exists
+    std::wstring mountRelease;             // release token from the image, as in "26H2"
+    bool mountDirty = false;               // debloat wrote to the live mount, not yet saved
     mount::Entry mountedEntry;             // the live mount, when one exists
 
     // Debloat screen state.
@@ -71,6 +75,12 @@ struct Session {
     size_t debIndex = 0;                       // progress through debPlan
     std::wstring debFailed;                    // first item that failed, if any
     std::wstring debError;
+    std::vector<std::wstring> debStripped;     // leftovers cleared from the image
+    std::vector<std::wstring> debStuck;        // leftovers that would not go
+    std::vector<std::wstring> debStaging;      // staging switches written
+    std::vector<std::wstring> debStagingStuck; // staging switches that would not write
+    bool debOneDrive = false;                  // the plan asked for OneDrive, so its
+                                               // installer binaries go on the save
 
     // Build ISO screen state. The source media is whatever ISO the mount came
     // from when that is still known, so the common flow never asks for a path.
@@ -187,6 +197,16 @@ bool BuildMatches(const std::string& build, const std::string& query) {
 // helper that builds that name is defined further down.
 std::wstring MountLabel(const Session& s);
 
+// Defined further down, but the mount helpers below need them early: the origin
+// of a mount is remembered as a sidecar when it is created and read back when
+// one is adopted at startup.
+bool IsIsoPath(const std::wstring& path);
+std::wstring RecallOrigin(const std::wstring& mountDir);
+
+// The numbered prompt. Defined with the input helpers further down, but the
+// cleanup entry asks its own question before those exist.
+bool Ask(int lo, int hi, int& value);
+
 // Ends a session without touching the image. A mount that is still open is left
 // exactly as it is: DISM keeps the entry, the folder stays full, and the next
 // run's recovery screen adopts it so debloating can continue where it stopped.
@@ -213,9 +233,21 @@ void ResetSession(Session& s) {
 }
 
 void Banner() {
+    // The glyph is the app icon in miniature: four panes split by a cross.
+    //
+    // Each pane is four columns by two rows. A console cell is about half as
+    // wide as it is tall, so that block measures roughly 4 by 4 in pixels and
+    // reads as a square. Five columns by one row (the first attempt) is 5 by 2,
+    // which fills into two tall bars rather than four panes.
+    //
+    // The cross is the single gap column and the line gap between the two rows.
+    // Full blocks are used, not half blocks: half blocks shade only the top or
+    // bottom of a cell, so the middle of the glyph stays empty and it reads as
+    // the icon inverted.
     Line(L"");
-    Line(L"  \x1b[1;37mW I N T E R\x1b[0m         \x1b[90mv" + std::wstring(kVersion) + L"\x1b[0m");
-    Line(L"  \x1b[36mDownload, Debloat, Deploy\x1b[0m");
+    Line(L"  \x1b[1;37m████ ████\x1b[0m  \x1b[1;37mW I N T E R\x1b[0m         \x1b[90mv" +
+         std::wstring(kVersion) + L"\x1b[0m");
+    Line(L"  \x1b[1;37m████ ████\x1b[0m  \x1b[36mDownload, Debloat, Deploy\x1b[0m");
 }
 
 // Every exit goes through here. A finished session should not leave its last
@@ -281,6 +313,18 @@ void AdoptMount(Session& s, const mount::Entry& entry) {
     s.mountedEntry = entry;
     s.mountName.clear();
     s.mountDesc.clear();
+    // The sidecar survives a restart, so a stick written in a later session
+    // still finds its boot files without being pointed at an ISO by hand.
+    s.mountOrigin = RecallOrigin(entry.mountDir);
+    // Nothing here knows whether the previous session left debloat staging
+    // unsaved, and the stick is written from the file on disk. Assuming clean
+    // would ship an old image, so an adopted mount is committed once before a
+    // write. A needless commit costs minutes; a stale image costs the install.
+    s.mountDirty = true;
+
+    // The release is what makes a label read like Windows 11 Pro 26H2, and
+    // it comes from the image rather than its file name.
+    if (!debloat::ReleaseToken(entry.mountDir, s.mountRelease)) s.mountRelease.clear();
 
     std::vector<image::Index> table;
     std::string error;
@@ -296,10 +340,98 @@ void AdoptMount(Session& s, const mount::Entry& entry) {
 // What the mount is called on screen: the edition name when it is known, and
 // the file name alone when it is not.
 std::wstring MountLabel(const Session& s) {
-    if (!s.mountName.empty()) return s.mountName;
+    if (!s.mountName.empty()) {
+        if (s.mountRelease.empty()) return s.mountName;
+        // Some index names already carry the release; appending it twice reads
+        // as a typo, so a name that contains it is left alone.
+        if (s.mountName.find(s.mountRelease) != std::wstring::npos) return s.mountName;
+        return s.mountName + L" " + s.mountRelease;
+    }
     const std::wstring& file = s.mountedEntry.imageFile;
     const size_t cut = file.find_last_of(L"\\/");
     return cut == std::wstring::npos ? file : file.substr(cut + 1);
+}
+
+// The ISO a mount came from is needed later by the build and the stick: both
+// want the boot files, which only the media carries. The mount folder is named
+// after the image and not the media, so the link is kept in a sidecar beside
+// it. Without one, a mount adopted after a restart forgets where it came from
+// and the stick has to be pointed at a source by hand.
+std::wstring OriginSidecar(const std::wstring& mountDir) { return mountDir + L".origin"; }
+
+void RememberOrigin(const std::wstring& mountDir, const std::wstring& origin) {
+    if (mountDir.empty() || origin.empty() || !IsIsoPath(origin)) return;
+    fs::WriteAtomic(OriginSidecar(mountDir), origin);
+}
+
+std::wstring RecallOrigin(const std::wstring& mountDir) {
+    std::wstring text;
+    if (mountDir.empty()) return text;
+    if (!fs::ReadAll(OriginSidecar(mountDir), text)) return text;
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' ')) {
+        text.pop_back();
+    }
+    return text;
+}
+
+// Commits the live mount and puts it straight back, so the rest of the program
+// keeps a live image and the file on disk carries what was just done to it.
+// This is what the stick is written from, which is why it is not optional.
+bool SaveMount(Session& s, std::string& error) {
+    if (s.mountedEntry.mountDir.empty() || !s.mountDirty) return true;
+
+    const mount::Entry entry = s.mountedEntry;
+    if (!mount::Unmount(entry.mountDir, true, error)) return false;
+
+    // The edits are on disk now, and the image is finally writable as a file.
+    // This is the one moment the leftovers can actually be removed: inside the
+    // mount DISM holds every serviced file open and refuses the delete, which
+    // is why a strip attempted there collected nothing but failures.
+    s.debStripped.clear();
+    s.debStuck.clear();
+    {
+        std::vector<std::wstring> paths;
+        std::vector<std::wstring> labels;
+        std::vector<debloat::Leftover> wanted = debloat::LeftoverTargets();
+        if (s.debOneDrive) {
+            // OneDrive keeps its installer in the system folders, and only the
+            // image file can drop it. Its appx alone does not stop OOBE from
+            // running that copy on the first sign in.
+            const std::vector<debloat::Leftover> extra = debloat::OneDriveTargets();
+            wanted.insert(wanted.end(), extra.begin(), extra.end());
+        }
+        for (const debloat::Leftover& target : wanted) {
+            paths.push_back(target.path);
+            labels.push_back(target.label);
+        }
+        std::vector<std::wstring> removed;
+        std::vector<std::wstring> failed;
+        std::string stripError;
+        // A failure here is reported, never turned into a lost save: the image
+        // is already written and the user's work is safe either way.
+        if (isobuild::StripImagePaths(entry.imageFile, paths, removed, failed, stripError)) {
+            for (size_t i = 0; i < paths.size(); ++i) {
+                if (std::find(removed.begin(), removed.end(), paths[i]) != removed.end()) {
+                    s.debStripped.push_back(labels[i]);
+                }
+            }
+        } else {
+            for (const std::wstring& bad : failed) {
+                for (size_t i = 0; i < paths.size(); ++i) {
+                    if (paths[i] == bad) s.debStuck.push_back(labels[i]);
+                }
+            }
+            log::Step(L"debloat: strip on save", 1, text::Widen(stripError));
+        }
+    }
+
+    // If the remount fails the image is still saved, so the failure is reported
+    // as a lost mount rather than a lost change.
+    s.mountDirty = false;
+    s.mountedEntry = mount::Entry();
+    if (!mount::Mount(entry.imageFile, entry.index, entry.mountDir, true, error)) return false;
+    s.mountedEntry = entry;
+    return true;
 }
 
 void DrawMain(const Session& s) {
@@ -317,7 +449,7 @@ void DrawMain(const Session& s) {
     Line(L"  \x1b[90mLog\x1b[0m     " + log::CurrentFile());
     Line(L"");
     Line(L"  \x1b[1m1\x1b[0m  Download Windows ISO");
-    Line(L"  \x1b[1m2\x1b[0m  Mount / unmount image");
+    Line(L"  \x1b[1m2\x1b[0m  Mount image");
     if (s.mountedEntry.mountDir.empty()) {
         Line(L"  \x1b[90m3  Debloat image              (mount an image first)\x1b[0m");
     } else {
@@ -333,26 +465,30 @@ void DrawMain(const Session& s) {
     } else {
         Line(L"  \x1b[1m5\x1b[0m  Build ISO");
     }
-    Line(L"  \x1b[1m6\x1b[0m  Credits");
-    if (s.mountedEntry.mountDir.empty()) {
-        Line(L"  \x1b[1m7\x1b[0m  Clear workspace");
-    } else {
-        Line(L"  \x1b[90m7  Clear workspace             (unmount the image first)\x1b[0m");
-    }
+    // One entry owns the teardown: unmounting and clearing the workspace were
+    // two separate chores that had to be done in a fixed order, and getting it
+    // wrong meant a refused clear and a manual trip back to the mount screen.
+    Line(s.mountedEntry.mountDir.empty()
+             ? L"  \x1b[1m6\x1b[0m  Clear workspace"
+             : L"  \x1b[1m6\x1b[0m  Unmount and clear workspace");
+    Line(L"  \x1b[1m7\x1b[0m  Credits");
     Line(L"  \x1b[1m0\x1b[0m  Exit");
 
     // No second copy of the mount fact down here: it is already named under the
     // banner, where it cannot be missed or scrolled past.
-    if (!s.catalog.empty()) {
-        Line(L"");
-        Detail(text::Format(L"%d full images in the catalogue", (int)s.catalog.size()));
-    }
     Line(L"");
 }
 
 void DrawProducts(const Session& s) {
     BeginScreen(L"Download Windows ISO \x1b[0m\x1b[90m> Choose Windows version");
     Crumb(L"Step 1 of 4");
+
+    // The catalogue size belongs here rather than on the main menu: it describes
+    // what the download flow can offer, not what the app is currently doing.
+    if (!s.catalog.empty()) {
+        Line(L"");
+        Detail(text::Format(L"%d full images in the catalogue", (int)s.catalog.size()));
+    }
 
     const std::vector<std::string> products = Products(s.catalog);
     for (size_t i = 0; i < products.size(); ++i) {
@@ -462,10 +598,16 @@ void DrawUpdateTreatment(const Session& s) {
     // The default rows on the one the package set actually supports: without
     // this the converter would copy the base tree and the image would keep the
     // base build number, whatever the catalogue advertised.
+    // The third format recompresses the whole image into a solid .esd at the end
+    // of the convert, which is the single longest phase of the build, and it then
+    // has to be expanded again before the image can be mounted for the debloat.
+    // Saying so is the difference between a build the user plans around and one
+    // that looks hung for twenty minutes.
     Numbered(1, L"Base image only", L"keeps the base build number");
     Numbered(2, L"Integrate the downloaded updates",
-             s.level == uup::ConvertLevel::Updates ? L"recommended" : std::wstring());
-    Numbered(3, L"Updates plus a solid install.esd", L"like the official media, slower");
+             L"faster, keeps an editable install.wim");
+    Numbered(3, L"Updates plus a solid install.esd",
+             L"like the official media, adds a long compression pass");
     BackRow();
 }
 
@@ -591,7 +733,7 @@ void DrawDebloatTier(const Session& s) {
         Numbered(tier, debloat::TierName(s.debCat, row), debloat::TierDetail(s.debCat, row));
     }
     Line(L"");
-    Line(L"  \x1b[90mNothing is written until the mount is unmounted with save.\x1b[0m");
+    Line(L"  \x1b[90mNothing reaches the image file until the stick is written.\x1b[0m");
     Line(L"");
     Line(L"  \x1b[1m0\x1b[0m  Back");
     Line(L"");
@@ -635,7 +777,7 @@ void DrawDebloatPlan(const Session& s) {
 
     Line(L"");
     Line(L"  " + Count((long long)s.debPlan.size(), L"items") + L" will be changed:");
-    Line(L"  the image is only rewritten when the mount is unmounted with save.");
+    Line(L"  the image file is rewritten when the stick is written.");
     Line(L"");
 }
 
@@ -815,7 +957,7 @@ void RunIsoBuild(Session& s) {
     Ok(L"Built " + result.isoPath);
     Detail(text::HumanBytes(result.bytes) + L", " + std::wstring(ModeName(s.isoOptions.mode)));
     Blank();
-    Detail(L"The mount is still open; unmount it with save to keep the edits.");
+    Detail(L"The mount is still open; write the stick to keep the edits.");
     Blank();
     Pause();
 }
@@ -997,32 +1139,47 @@ void DrawUsbPlan(const Session& s) {
     Line(L"");
 }
 
+// Records which ISO a staged tree was unpacked from. The tree is only reusable
+// for the same source, since the boot files are what it exists to provide.
+std::wstring StageOriginPath(const std::wstring& stage) { return stage + L".origin"; }
+
+std::wstring RecallStageOrigin(const std::wstring& stage) {
+    std::wstring text;
+    if (!fs::ReadAll(StageOriginPath(stage), text)) return text;
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n')) text.pop_back();
+    return text;
+}
+
 // Joins the two halves of a stick: the media tree from the chosen ISO, and the
 // image from the live mount. The capture happens here rather than at build time
 // so the stick always holds what the mount holds right now.
+//
+// The two halves have opposite needs. The boot files never change, so unpacking
+// the ISO again is pure cost. The install image is the debloat itself, so
+// reusing an old one would put a stale Windows on the stick and silently undo
+// the work. The tree is therefore reused, and the image inside it is always
+// rebuilt from the image file the user's edits were just saved into.
 bool StageUsbTree(Session& s, std::string& error) {
     const std::wstring stage = usb::StagingDir();
+    const std::wstring sources = paths::Join(stage, L"sources");
 
-    // A tree that is already complete is the tree that was last written. Rebuilding
-    // it would discard a verified install image and pay the whole staging cost
-    // again, so an intact one is reused as it stands. The check is the same one
-    // the write itself uses, which keeps the two from disagreeing.
-    if (fs::DirExists(stage)) {
-        usb::Plan existing = usb::Inspect(stage, s.usbPlan.label);
-        if (existing.ok) {
-            log::Step(L"usb: reuse staged tree", 0, stage);
-            return true;
-        }
+    bool mediaReady = false;
+    if (fs::DirExists(stage) && RecallStageOrigin(stage) == s.usbMedia) {
+        mediaReady = fs::DirExists(sources) &&
+                     fs::FileExists(paths::Join(stage, L"bootmgr")) &&
+                     fs::FileExists(paths::Join(sources, L"boot.wim"));
+        if (mediaReady) log::Step(L"usb: reuse staged media tree", 0, stage);
     }
 
-    fs::RemoveTree(stage);
-    paths::Ensure(stage);
+    if (!mediaReady) {
+        fs::RemoveTree(stage);
+        paths::Ensure(stage);
+        if (!isobuild::UnpackMedia(s.usbMedia, stage, error)) return false;
+        fs::WriteAtomic(StageOriginPath(stage), s.usbMedia);
+    }
 
-    if (!isobuild::UnpackMedia(s.usbMedia, stage, error)) return false;
-
-    // The unpacked install image is replaced by the captured one, so the source
-    // layout never decides what the stick carries.
-    const std::wstring sources = paths::Join(stage, L"sources");
+    // Whatever image the tree arrived with is thrown away: the one written is
+    // always exported from the image the mount is backed by.
     for (const std::wstring& file : fs::ListFiles(sources)) {
         const std::wstring lower = text::Widen(text::Lower(text::Narrow(file)));
         if (lower.rfind(L"install.", 0) == 0) fs::RemoveFile(paths::Join(sources, file));
@@ -1034,6 +1191,21 @@ bool StageUsbTree(Session& s, std::string& error) {
     // nothing. Export reads the image itself, which holds the real payload.
     const std::wstring target = paths::Join(sources, L"install.wim");
     if (!isobuild::ExportMedia(s.mountedEntry.imageFile, s.mountedEntry.index, target, error)) {
+        return false;
+    }
+
+    // The save already strips the image, but the export re-packs every index and
+    // a stick is the one artifact nobody can fix afterwards. Stripping the file
+    // that is about to be written costs a few seconds and closes that gap.
+    std::vector<std::wstring> paths;
+    for (const debloat::Leftover& leftover : debloat::LeftoverTargets()) {
+        paths.push_back(leftover.path);
+    }
+    std::vector<std::wstring> removed;
+    std::vector<std::wstring> failed;
+    std::string stripError;
+    if (!isobuild::StripImagePaths(target, paths, removed, failed, stripError)) {
+        error = stripError.empty() ? "the leftover strip failed" : stripError;
         return false;
     }
 
@@ -1050,6 +1222,31 @@ void RunUsbWrite(Session& s) {
 
     std::string error;
     bool ok = false;
+
+    // The stick is written from the image file on disk, and DISM holds that
+    // file open while the mount is live, so the debloat has to be committed
+    // first. It is saved here without asking: everything else in the flow is
+    // the user's choice, but this is the only way what they just did can reach
+    // the stick at all.
+    if (s.mountDirty) {
+        Line(L"  Saving the debloat into the image ...");
+        Line(L"");
+        bool saved = false;
+        {
+            Spinner spin(L"saving the image, this cannot be interrupted");
+            saved = SaveMount(s, error);
+        }
+        if (!saved) {
+            Fail(L"Could not save and reopen the image: " + text::Widen(error));
+            Blank();
+            Detail(L"Nothing has been written to the stick.");
+            Detail(L"Check the mount with \"Mount / unmount image\" before trying again.");
+            Pause();
+            return;
+        }
+        Ok(L"Saved. The stick is written from the saved image.");
+        Blank();
+    }
 
     {
         Spinner spin(L"staging the media tree");
@@ -1172,17 +1369,56 @@ void RunUsbWrite(Session& s) {
 int RunCleanup(Session& s) {
     BeginScreen(L"Cleanup \x1b[0m\x1b[90m> Clear the workspace");
 
-    // A mounted image lives inside the workspace. Deleting the tree under it
-    // would rip the mount out of DISM's hands, so this refuses instead.
+    // A mounted image lives inside the workspace, and the image file it reads
+    // from is in there too. Clearing the tree under a live mount would rip it
+    // out of DISM's hands and delete the file being serviced, so the mount is
+    // settled first. How it ends is the user's call, never taken for them.
     if (!s.mountedEntry.mountDir.empty()) {
-        Line(L"  An image is mounted, and its folder is inside the workspace.");
-        Line(L"  Clearing the workspace now would pull the mount out from under DISM.");
+        const std::wstring kept = MountLabel(s);
+        Line(L"  \x1b[33mMounted\x1b[0m  " + kept);
+        Line(L"");
+        Line(L"  Clearing the workspace deletes the image and the mount folder,");
+        Line(L"  so the mount has to end first. What it holds is your choice:");
+        Line(L"");
+        Line(L"  \x1b[1m1\x1b[0m  Save the changes into the image, then clear");
+        Line(L"  \x1b[1m2\x1b[0m  Throw the changes away, then clear");
+        Line(L"");
+        Line(L"  \x1b[1m0\x1b[0m  Back");
+        Line(L"");
+
+        int how = -1;
+        if (!Ask(0, 2, how)) return 0;
+        if (how == 0) return 0;
+
+        const bool commit = (how == 1);
+        ClearScreen();
+        Banner();
+        Head(L"Cleanup \x1b[0m\x1b[90m> Ending the mount");
+        Crumb(s.mountedEntry.mountDir);
+        Line(L"  " + std::wstring(commit ? L"Saving the changes back into the image."
+                                       : L"Discarding every change."));
+        Line(L"");
+
+        std::string error;
+        bool unmounted = false;
+        {
+            Spinner spin(L"unmounting the image, this cannot be interrupted");
+            unmounted = mount::Unmount(s.mountedEntry.mountDir, commit, error);
+        }
+        if (!unmounted) {
+            Fail(L"Could not unmount: " + text::Widen(error));
+            Blank();
+            Detail(L"It is still registered, so nothing was deleted.");
+            Detail(L"Close anything using " + s.mountedEntry.mountDir + L" and try again.");
+            Blank();
+            Pause();
+            return 0;
+        }
+
+        s.mountedEntry = mount::Entry();
+        s.mountDirty = false;
+        Ok(commit ? L"Changes saved and unmounted." : L"Changes discarded and unmounted.");
         Blank();
-        Detail(L"at " + s.mountedEntry.mountDir);
-        Detail(L"Unmount it with menu 3, then run this again.");
-        Blank();
-        Pause();
-        return 0;
     }
 
     const std::wstring root = paths::Root();
@@ -1334,10 +1570,11 @@ void RunDownload(Session& s, const uup::KeyName& language, const uup::KeyName& e
         return;
     }
 
-    if (!Confirm(L"Download and build this ISO?")) {
-        Line(L"  Cancelled.");
-        return;
-    }
+    // No confirmation here on purpose. Nothing is destroyed: the packages land in
+    // a staging folder and the media tree is assembled beside it, and both are
+    // reused by a later run. The screen above already names the build, language,
+    // edition and output, so a second "are you sure" only costs a keystroke.
+    // The destructive steps (image write, workspace clear) still ask.
 
     // ---------------- packages ----------------
     std::string error;
@@ -1350,11 +1587,58 @@ void RunDownload(Session& s, const uup::KeyName& language, const uup::KeyName& e
         return;
     }
 
+    // UUP dump ships the Store apps as a second, separate download, and its own
+    // generated script fetches that one first. Without it UUPs holds no .appx at
+    // all, the converter's app pass never opens, and the finished image installs
+    // without Store, Store Purchase App or Desktop App Installer. The two sets
+    // are joined into one list so the single progress row covers the whole run
+    // and never resets halfway through.
+    //
+    // This list is fetched from the same host that serves the package list, and
+    // that host rate limits (HTTP 429) when a run follows several others in quick
+    // succession. A refusal is a refusal, not a build without apps: carrying on
+    // would silently produce a Store-less image, which is exactly the fault this
+    // step exists to fix. uupdump's own script loops on this endpoint until it
+    // answers, so this retries with a widening pause and fails loudly instead of
+    // quietly downgrading the image.
+    const int osCount = (int)packages.size();
+    std::vector<uup::Package> apps;
+    const int tries = 6;
+    for (int attempt = 1;; ++attempt) {
+        std::string appError;
+        if (uup::LoadAppPackages(s.build.uuid, apps, appError)) break;
+
+        if (attempt >= tries) {
+            Fail(L"Could not resolve the Store app set: " + text::Widen(appError));
+            Blank();
+            Line(L"  Building without it would produce an image with no Store, which");
+            Line(L"  is the fault this step exists to prevent, so the run stops here.");
+            Line(L"  The package list above stays valid; run this again in a few minutes.");
+            Pause();
+            return;
+        }
+
+        // 429 is a short throttle, so the wait grows: 10, 20, 40, 80, 160 seconds.
+        const int wait = 10 * (1 << (attempt - 1));
+        Warn(L"Store app set not available yet: " + text::Widen(appError));
+        Detail(text::Format(L"Retrying in %d seconds (attempt %d of %d)", wait, attempt + 1, tries));
+        Sleep((DWORD)wait * 1000);
+    }
+
+    if (osCount > 0) apps.insert(apps.end(), packages.begin(), packages.end());
+    packages.swap(apps);
+
     long long totalBytes = 0;
     for (const uup::Package& p : packages) totalBytes += p.size;
 
-    Ok(text::Format(L"%d packages, %s", (int)packages.size(),
-                    text::HumanBytes(totalBytes).c_str()));
+    const int appCount = (int)packages.size() - osCount;
+    if (appCount > 0) {
+        Ok(text::Format(L"%d packages plus %d Store app bundles, %s", osCount, appCount,
+                        text::HumanBytes(totalBytes).c_str()));
+    } else {
+        Ok(text::Format(L"%d packages, %s", (int)packages.size(),
+                        text::HumanBytes(totalBytes).c_str()));
+    }
 
     const std::wstring stage =
         paths::Join(paths::Uup(), text::Widen(s.build.build + "-" + s.build.arch));
@@ -1372,34 +1656,81 @@ void RunDownload(Session& s, const uup::KeyName& language, const uup::KeyName& e
     static int fileIndex = 0;
     static int fileTotal = 0;
     static std::wstring fileLabel;
-    auto onFile = [](int index, int total, const std::string& /*name*/) {
+    // The package name is the whole label. The prefix already carries bytes and
+    // percentage, and a file counter beside them competes for the same columns
+    // without telling the user anything the bar does not. Long names are elided
+    // in the middle, so the tail naming the language and the architecture stays.
+    auto onFile = [](int index, int total, const std::string& name) {
         fileIndex = index + 1;
         fileTotal = total;
-        fileLabel = text::Format(L"%d / %d files", fileIndex, fileTotal);
+        fileLabel = text::Widen(name);
+        if (fileLabel.empty()) {
+            fileLabel = text::Format(L"%d / %d files", fileIndex, fileTotal);
+        }
     };
+    // The download row is the only place a transfer speed is meaningful. The bar
+    // follows bytes on disk; the speed follows bytes received, because the disk
+    // figure jumps when a verified file is credited and would show a burst no
+    // link ever made. The comment beside ProgressRate explains the split.
+    static long long netBytes = 0;
+    auto onNet = [](long long bytesSoFar) { netBytes = bytesSoFar; };
     auto onBytes = [](long long done, long long total) {
-        Progress(done, total, fileLabel.empty() ? std::wstring(L"downloading") : fileLabel);
+        ProgressNet(done, total, netBytes,
+                    fileLabel.empty() ? std::wstring(L"downloading") : fileLabel);
     };
 
     // Signed links expire within minutes, so the engine asks for a new list
-    // whenever its URLs have gone stale or a file is refused.
+    // whenever its URLs have gone stale or a file is refused. The app set is a
+    // separate request and signs its own links, so it is re-issued alongside.
     struct RefreshContext {
         std::string uuid;
         std::string language;
         std::string edition;
-    } context{s.build.uuid, language.key, edition.key};
+        bool withApps = false;
+        // The run's own list. The app half signs its links separately and cannot
+        // always be re-issued, so a refresh that is refused midway must not make
+        // the OS half look missing: that turned a throttle into "package list
+        // unavailable" and left the run with nothing to fetch.
+        const std::vector<uup::Package>* held = nullptr;
+    } context{s.build.uuid, language.key, edition.key, appCount > 0, &packages};
 
     auto refetch = [](void* raw, std::vector<uup::Package>& out, std::string& why) {
         const RefreshContext* c = static_cast<const RefreshContext*>(raw);
-        return uup::LoadPackages(c->uuid, c->language, c->edition, out, why);
+        if (!uup::LoadPackages(c->uuid, c->language, c->edition, out, why)) return false;
+
+        // The app half is optional here. Its links are only needed by the files
+        // that carry them, and a stubborn 429 on that request would otherwise
+        // throw away a good OS list.
+        std::vector<uup::Package> apps;
+        if (c->withApps && uup::LoadAppPackages(c->uuid, apps, why)) {
+            out.insert(out.end(), apps.begin(), apps.end());
+        }
+        return true;
+    };
+
+    auto heldList = [](void* raw, std::vector<uup::Package>& out) {
+        const RefreshContext* c = static_cast<const RefreshContext*>(raw);
+        if (c->held) out = *c->held;
     };
 
     uup::RefreshOptions refresh;
     refresh.fetch = refetch;
     refresh.ctx = &context;
+    refresh.cache = heldList;
+
+    // A sentence about the run rather than its numbers goes above the bar, not
+    // inside it. The live row is closed first so the text keeps its own line and
+    // the next redraw opens a fresh row underneath instead of painting over it.
+    auto onNote = [](const std::wstring& text) {
+        ProgressDone();
+        fileIndex = 0;
+        fileTotal = 0;
+        fileLabel.clear();
+        Detail(text);
+    };
 
     const uup::DownloadReport report =
-        uup::DownloadPackages(packages, packageDir, onFile, onBytes, refresh);
+        uup::DownloadPackages(packages, packageDir, onFile, onBytes, onNet, onNote, refresh);
     ProgressDone();
 
     Line(L"");
@@ -1419,9 +1750,15 @@ void RunDownload(Session& s, const uup::KeyName& language, const uup::KeyName& e
     Banner();
     Head(L"Building the ISO");
 
-    Line(L"  This runs the official UUP converter and typically takes 15-40 minutes.");
-    Line(L"  It runs windowless; the live line below shows the current step, the bytes");
-    Line(L"  written and the elapsed time.");
+    // An honest figure beats a hopeful one. The update pass on this machine runs
+    // close to half an hour because DISM has to service a 4.8 GB cumulative
+    // update, and the solid format then recompresses the whole image, which took
+    // this box past ninety minutes. A short estimate here reads as a hang later.
+    Line(L"  This runs the official UUP converter. The update pass alone takes about");
+    Line(L"  30 minutes on this machine, and a solid install.esd adds a long");
+    Line(L"  compression pass on top, so that format can pass 90 minutes.");
+    Line(L"  It runs windowless; the live line below shows the stage bar, the bytes of");
+    Line(L"  the file being written, the write speed, the elapsed time and the step.");
     Line(L"");
 
     uup::ConvertOptions options;
@@ -1496,11 +1833,11 @@ int Run() {
                 if (!Ask(0, 7, choice)) return Finish(session, 0);
                 if (choice == 0) return Finish(session, 0);
                 if (choice == 6) {
-                    session.screen = Screen::Credits;
+                    session.screen = Screen::Cleanup;
                     break;
                 }
                 if (choice == 7) {
-                    session.screen = Screen::Cleanup;
+                    session.screen = Screen::Credits;
                     break;
                 }
 
@@ -2046,6 +2383,10 @@ int Run() {
                 session.mountName = label;
                 session.mountDesc = text::Widen(
                     chosen.description.empty() ? chosen.name : chosen.description);
+                if (!debloat::ReleaseToken(point, session.mountRelease)) {
+                    session.mountRelease.clear();
+                }
+                RememberOrigin(point, session.mountOrigin);
                 // Mounting is the end of this flow, not a step in it: the image
                 // is now live and every entry from here works on it, so the
                 // menu comes back rather than a screen that only offers unmount.
@@ -2133,9 +2474,46 @@ int Run() {
                                         session.debPresent, error)) {
                     Fail(L"Could not read the image: " + text::Widen(error));
                     Blank();
+                    Detail(L"The mount is still live, so nothing has been lost.");
+                    Detail(L"Pick another category, or unmount and mount it again.");
+                    Blank();
                     Pause();
-                    session.screen = Screen::Main;
+                    session.screen = Screen::DebloatCategory;
                     break;
+                }
+
+                // Apps and Packages both touch what Windows does with apps, so
+                // both settle the staging switches first. A stock image carries
+                // no consumer packages at all: Windows fetches them after
+                // install, so these switches are the only thing that stops the
+                // apps coming back on a machine made from this stick.
+                session.debStaging.clear();
+                session.debStagingStuck.clear();
+                if (session.debCat != debloat::Category::Features) {
+                    ClearScreen();
+                    Banner();
+                    Head(L"Debloat \x1b[0m\x1b[90m> Stopping app staging");
+                    Crumb(std::wstring(debloat::kStagingLabel) + L" on " + MountLabel(session));
+                    Line(L"  Turning off the switches Windows reads before it installs an app ...");
+                    Line(L"");
+                    {
+                        Spinner spin(L"writing the staging switches into the image");
+                        debloat::BlockAppStaging(session.mountedEntry.mountDir,
+                                                 session.debStaging, session.debStagingStuck);
+                    }
+                    session.mountDirty = true;
+                    Blank();
+                    if (session.debStaging.empty() && session.debStagingStuck.empty()) {
+                        Detail(L"This image carries no hives to write.");
+                    } else {
+                        for (const std::wstring& name : session.debStaging) {
+                            Ok(L"  " + name);
+                        }
+                        for (const std::wstring& name : session.debStagingStuck) {
+                            Warn(L"  " + name + L" would not write");
+                        }
+                    }
+                    Blank();
                 }
                 if (session.debPresent.empty()) {
                     // Apps is the one category a normal image can legitimately
@@ -2282,6 +2660,14 @@ int Run() {
                 // with nothing said about the items after it.
                 const size_t total = session.debPlan.size();
                 std::vector<std::wstring> failed;
+
+                // OneDrive's installer binaries cannot leave a live mount, so
+                // the save has to know they were asked for. Recorded before the
+                // run so a failed appx removal does not silently skip the strip.
+                session.debOneDrive = false;
+                for (const debloat::Item& queued : session.debPlan) {
+                    if (queued.oneDrive) session.debOneDrive = true;
+                }
                 for (session.debIndex = 0; session.debIndex < total; ++session.debIndex) {
                     const debloat::Item& item = session.debPlan[session.debIndex];
                     ProgressCount((long long)session.debIndex, (long long)total, item.label);
@@ -2292,7 +2678,21 @@ int Run() {
                         failed.push_back(item.label);
                     }
                 }
+
+                // Apps leave more behind than their package. The shell hook,
+                // the policy template and the phone plumbing are plain files
+                // DISM never mentions, so an image can report every package
+                // removed and still show Game Bar or Phone Link.
+                //
+                // They cannot be deleted from a live mount: DISM keeps every
+                // serviced file open and the delete answers access denied, so a
+                // strip attempted here only collects failures. It runs on the
+                // image file once the mount is saved, which is what the note
+                // below tells the user to expect.
+                session.debStripped.clear();
+                session.debStuck.clear();
                 ProgressDone();
+                session.mountDirty = true;
 
                 if (!failed.empty()) {
                     const size_t done = total - failed.size();
@@ -2308,11 +2708,27 @@ int Run() {
                     }
                     Blank();
                     Detail(L"The items that did change are in the mounted image.");
-                    Detail(L"Unmount with discard to throw all of it away, or save to keep them.");
+                    Detail(L"Write the stick to save them, or unmount with discard to throw them away.");
                 } else {
                     Ok(text::Format(L"%d items changed in the mounted image.", (int)total));
                     Blank();
-                    Detail(L"Nothing reaches the .wim until the mount is unmounted with save.");
+                    Detail(L"Write the stick to save them into the image file.");
+                }
+
+                // The leftovers are reported separately from the packages: they
+                // are files, not packages, and naming them is the only way to
+                // know the strip really ran instead of matching nothing.
+                if (!session.debStripped.empty() || !session.debStuck.empty()) {
+                    Blank();
+                    if (!session.debStripped.empty()) {
+                        Detail(text::Format(L"%d app leftovers cleared:",
+                                            (int)session.debStripped.size()));
+                        for (const std::wstring& name : session.debStripped) Detail(L"  " + name);
+                    }
+                    if (!session.debStuck.empty()) {
+                        Warn(text::Format(L"%d leftovers would not go:", (int)session.debStuck.size()));
+                        for (const std::wstring& name : session.debStuck) Detail(L"  " + name);
+                    }
                 }
 
                 Blank();

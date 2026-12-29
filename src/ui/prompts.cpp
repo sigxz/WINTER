@@ -212,7 +212,220 @@ void ProgressCount(long long done, long long total, const std::wstring& label) {
                           label);
 }
 
-void ProgressDone() { Emit("\r\x1b[2K"); }
+namespace {
+
+// Speed sampling state. The window is short on purpose: a wireless drop or a
+// stalled connection shows up within a second instead of being averaged away
+// by a minute of faster history. The first sample only sets the baseline, so
+// the figure appears one tick after the run starts rather than as a spike.
+ULONGLONG g_rateTime = 0;
+long long g_rateBytes = 0;
+double g_rateSpeed = 0.0;
+bool g_rateSeeded = false;
+
+// Redraw throttle. The download engine reports progress once per socket read,
+// which on a fast link is thousands of calls a second. Redrawing on every one
+// floods the console with carriage-return erases faster than the terminal can
+// paint them, and the row visibly stutters. A repaint every ~120 ms is smooth to
+// the eye and cheap, and the last call before the run ends still lands because
+// the caller's final report is forced through by the byte-delta test.
+ULONGLONG g_rateDraw = 0;
+long long g_rateDrawn = -1;
+
+// The download runs one file at a time and each one is fetched by several
+// competing tiers of a single connection, so the raw per-read figure swings
+// wildly: a fresh connection starts at a trickle, a retry rewinds, a small
+// bundle finishes in one tick. Averaging over a short sliding window instead of
+// over the last socket read turns that into a figure that moves steadily, while
+// still reacting to a real stall within a couple of seconds.
+const size_t kRateWindow = 8;
+struct RateSample {
+    ULONGLONG time = 0;
+    long long bytes = 0;
+};
+RateSample g_rateSamples[kRateWindow];
+size_t g_rateCount = 0;
+size_t g_rateNext = 0;
+
+std::wstring RateText() {
+    if (g_rateSpeed < 1.0) return std::wstring();
+    return text::HumanBytes((long long)g_rateSpeed) + L"/s";
+}
+
+// Link speed for the download row, sampled from bytes received rather than
+// bytes on disk. The disk figure leaps whenever a verified file is credited,
+// which produced rates no connection could reach. This sampler sees only the
+// socket, so its figure is the internet speed the user asked for.
+//
+// Three states are possible and each is deliberate:
+//   no figure yet        nothing has been received in this window
+//   a figure             WinHTTP is transferring and the link is measurable
+//   no figure again      BITS or aria2c has the file; they report nothing
+//                        per byte, so silence beats a guess
+ULONGLONG g_netDraw = 0;
+long long g_netDrawn = -1;
+long long g_netLast = 0;          // last net total handed in
+RateSample g_netSamples[kRateWindow];
+size_t g_netSamplesValid = 0;
+size_t g_netNext = 0;
+double g_netSpeed = 0.0;
+
+std::wstring NetRateText() {
+    if (g_netSpeed < 1.0) return std::wstring();
+    return text::HumanBytes((long long)g_netSpeed) + L"/s";
+}
+
+}  // namespace
+
+// Same bar as Progress, plus the current transfer speed. Kept separate so the
+// rows that have no meaningful rate (an item count, a DISM phase) never show a
+// zero that would read as a stall. An unfinished download shows speed alone;
+// once it is done the speed would only be a memory of the past.
+//
+void ProgressRate(long long done, long long total, const std::wstring& label) {
+    const ULONGLONG now = GetTickCount64();
+
+    // Sample into a fixed ring. The oldest sample stays put until the ring is
+    // full, so the figure is a real average over the traffic that has landed
+    // rather than a spike off a single socket read.
+    const size_t newest = (g_rateNext + kRateWindow - 1) % kRateWindow;
+    if (g_rateCount == 0 || now - g_rateSamples[newest].time >= 120) {
+        g_rateSamples[g_rateNext] = RateSample{now, done};
+        g_rateNext = (g_rateNext + 1) % kRateWindow;
+        if (g_rateCount < kRateWindow) ++g_rateCount;
+
+        if (g_rateCount >= 2) {
+            // A ring that has just wrapped covers about one second, which is long
+            // enough to smooth a burst and short enough that a stall shows up
+            // immediately.
+            const size_t oldest = (g_rateNext - g_rateCount + kRateWindow) % kRateWindow;
+            const RateSample& from = g_rateSamples[oldest];
+            const ULONGLONG span = now - from.time;
+            if (span >= 200) {
+                const long long delta = done - from.bytes;
+                // A rewind is a retry, not negative speed: report zero and let
+                // the window recover instead of drawing a nonsense figure.
+                g_rateSpeed = delta > 0 ? (double)delta / ((double)span / 1000.0) : 0.0;
+            }
+        }
+    }
+
+    // The rate sampler still sees every call, so the average stays fresh; only
+    // the repaint is throttled. A finished run is always drawn, so the last
+    // visible figure is the real total rather than a frame a moment early.
+    const bool settled = total > 0 && done >= total;
+    if (!settled && done == g_rateDrawn) return;
+    if (!settled && g_rateDraw != 0 && now - g_rateDraw < 120) return;
+    g_rateDraw = now;
+    g_rateDrawn = done;
+
+    const std::wstring rate = RateText();
+    if (total <= 0) {
+        DrawProgressWithLabel(text::Format(L"  %s  %s  ", text::HumanBytes(done).c_str(),
+                                           rate.c_str()),
+                              label);
+        return;
+    }
+
+    const double ratio = (double)done / (double)total;
+    if (rate.empty()) {
+        DrawProgressWithLabel(text::Format(L"  [%s] %5.1f%%  %s / %s  ", Bar(ratio).c_str(),
+                                           ratio * 100.0, text::HumanBytes(done).c_str(),
+                                           text::HumanBytes(total).c_str()),
+                              label);
+        return;
+    }
+    DrawProgressWithLabel(text::Format(L"  [%s] %5.1f%%  %s / %s  %s  ", Bar(ratio).c_str(),
+                                       ratio * 100.0, text::HumanBytes(done).c_str(),
+                                       text::HumanBytes(total).c_str(), rate.c_str()),
+                          label);
+}
+
+void ProgressNet(long long done, long long total, long long net, const std::wstring& label) {
+    const ULONGLONG now = GetTickCount64();
+
+    // A shrinking net figure means the engine restarted a transfer. Treat it as
+    // a new baseline instead of a negative delta, so the speed never reads as a
+    // rewind and recovers within one window.
+    if (net < g_netLast) {
+        g_netSamplesValid = 0;
+        g_netNext = 0;
+        g_netSpeed = 0.0;
+    }
+    g_netLast = net;
+
+    // Sample at most every 120 ms, same cadence as the disk sampler, so a burst
+    // of socket reads is averaged rather than drawn as a spike.
+    const size_t newest = (g_netNext + kRateWindow - 1) % kRateWindow;
+    const bool due = g_netSamplesValid == 0 || now - g_netSamples[newest].time >= 120;
+    if (due) {
+        g_netSamples[g_netNext] = RateSample{now, net};
+        g_netNext = (g_netNext + 1) % kRateWindow;
+        if (g_netSamplesValid < kRateWindow) ++g_netSamplesValid;
+
+        if (g_netSamplesValid >= 2) {
+            const size_t oldest = (g_netNext - g_netSamplesValid + kRateWindow) % kRateWindow;
+            const RateSample& from = g_netSamples[oldest];
+            const ULONGLONG span = now - from.time;
+            if (span >= 200) {
+                const long long delta = net - from.bytes;
+                g_netSpeed = delta > 0 ? (double)delta / ((double)span / 1000.0) : 0.0;
+            }
+        }
+    }
+
+    // A figure received in the last second is still current; an older one is a
+    // tier that reports nothing, and is dropped rather than shown stale.
+    const size_t lastSample = (g_netNext + kRateWindow - 1) % kRateWindow;
+    if (g_netSamplesValid > 0 && now - g_netSamples[lastSample].time > 1200) {
+        g_netSpeed = 0.0;
+    }
+
+    const bool settled = total > 0 && done >= total;
+    if (!settled && g_netDraw != 0) {
+        const ULONGLONG since = now - g_netDraw;
+        if (since < 120) return;
+        // The bar can stand still while a slow transfer still needs a moving
+        // speed, so a frame is allowed every 400 ms even with no new bytes.
+        if (done == g_netDrawn && since < 400) return;
+    }
+    g_netDraw = now;
+    g_netDrawn = done;
+
+    const std::wstring rate = NetRateText();
+    if (total <= 0) {
+        DrawProgressWithLabel(text::Format(L"  %s  %s  ", text::HumanBytes(done).c_str(),
+                                           rate.c_str()),
+                              label);
+        return;
+    }
+
+    const double ratio = (double)done / (double)total;
+    if (rate.empty()) {
+        DrawProgressWithLabel(text::Format(L"  [%s] %5.1f%%  %s / %s  ", Bar(ratio).c_str(),
+                                           ratio * 100.0, text::HumanBytes(done).c_str(),
+                                           text::HumanBytes(total).c_str()),
+                              label);
+        return;
+    }
+    DrawProgressWithLabel(text::Format(L"  [%s] %5.1f%%  %s / %s  %s  ", Bar(ratio).c_str(),
+                                       ratio * 100.0, text::HumanBytes(done).c_str(),
+                                       text::HumanBytes(total).c_str(), rate.c_str()),
+                          label);
+}
+
+void ProgressDone() {
+    Emit("\r\x1b[2K");
+    g_rateSeeded = false;
+    g_rateSpeed = 0.0;
+    g_rateDraw = 0;
+    g_rateDrawn = -1;
+    g_netSpeed = 0.0;
+    g_netSamplesValid = 0;
+    g_netDraw = 0;
+    g_netDrawn = -1;
+    g_netLast = 0;
+}
 
 namespace {
 
@@ -229,52 +442,107 @@ std::wstring ElapsedClock() {
     return text::Format(L"%02llu:%02llu", minutes, seconds % 60);
 }
 
+// Write rate for a phase that reports bytes. Kept apart from the download
+// sampler so the two rows never share an average, and so a new file inside a
+// phase starts from its own baseline instead of the previous one's speed.
+ULONGLONG g_phaseRateTime = 0;
+long long g_phaseRateBytes = 0;
+double g_phaseRateSpeed = 0.0;
+
+// Highest ratio drawn so far in this phase run. Held here rather than inside the
+// draw call so PhaseDone can clear it: a second converter run must start its bar
+// at zero instead of inheriting the first run's finished curve.
+double g_phaseRatioHigh = 0.0;
+
+std::wstring PhaseRate(long long bytes) {
+    const ULONGLONG now = GetTickCount64();
+    if (g_phaseRateTime == 0 || bytes < g_phaseRateBytes) {
+        g_phaseRateTime = now;
+        g_phaseRateBytes = bytes;
+        g_phaseRateSpeed = 0.0;
+        return std::wstring();
+    }
+    // An unchanged figure means no new sample has landed, not that the write
+    // stopped: the mount tree is walked on a slower cadence than the row is
+    // redrawn. Keeping the last speed is honest; decaying it would make a busy
+    // stage read as a stall every other second.
+    if (bytes == g_phaseRateBytes) {
+        if (g_phaseRateSpeed < 1.0) return std::wstring();
+        return text::HumanBytes((long long)g_phaseRateSpeed) + L"/s";
+    }
+    const ULONGLONG elapsed = now - g_phaseRateTime;
+    if (elapsed >= 400) {
+        const double instant = (double)(bytes - g_phaseRateBytes) / ((double)elapsed / 1000.0);
+        g_phaseRateSpeed = instant > 0.0 ? instant * 0.4 + g_phaseRateSpeed * 0.6
+                                        : g_phaseRateSpeed * 0.6;
+        g_phaseRateTime = now;
+        g_phaseRateBytes = bytes;
+    }
+    if (g_phaseRateSpeed < 1.0) return std::wstring();
+    return text::HumanBytes((long long)g_phaseRateSpeed) + L"/s";
+}
+
+// One shape for every phase row: bar, percentage, counters, optional speed,
+// then the elapsed clock and the step. The bar always rests on a fraction that
+// is really known, which is why a byte phase with no total reports its stage
+// count instead of drawing a bar that could never move.
+std::wstring PhasePrefix(double ratio, const std::wstring& counters, const std::wstring& rate) {
+    std::wstring out = text::Format(L"  [%s] %5.1f%%  ", Bar(ratio).c_str(), ratio * 100.0);
+    out += counters;
+    if (!rate.empty()) {
+        out += L"  ";
+        out += rate;
+    }
+    out += text::Format(L"  %s  ", ElapsedClock().c_str());
+    return out;
+}
+
 }  // namespace
 
 void PhaseLine(const std::wstring& text) {
-    DrawProgressWithLabel(text::Format(L"  %s  ", ElapsedClock().c_str()), text);
+    DrawProgressWithLabel(PhasePrefix(0.0, std::wstring(), std::wstring()), text);
 }
 
 void PhaseProgress(long long done, long long total, const std::wstring& text) {
-    // The long DISM passes have no meaningful total, so the number alone is the
-    // honest form: it still moves, which is the point of showing it.
+    if (done < 0) done = 0;
+    // Without a total there is no honest percentage, so the row shows the bytes
+    // and the clock alone rather than a bar invented on a guess.
     if (total <= 0) {
-        DrawProgressWithLabel(text::Format(L"  %s  %s  ", ElapsedClock().c_str(),
-                                           text::HumanBytes(done).c_str()),
-                              text);
+        DrawProgressWithLabel(PhasePrefix(0.0, text::HumanBytes(done), std::wstring()), text);
         return;
     }
+    if (done > total) done = total;
 
     const double ratio = (double)done / (double)total;
-    if (ratio < 0.0 || ratio > 1.0) {
-        DrawProgressWithLabel(text::Format(L"  %s  %s  ", ElapsedClock().c_str(),
-                                           text::HumanBytes(done).c_str()),
-                              text);
-        return;
-    }
-    DrawProgressWithLabel(text::Format(L"  %s  [%s] %5.1f%%  %s / %s  ",
-                                       ElapsedClock().c_str(), Bar(ratio).c_str(),
-                                       ratio * 100.0, text::HumanBytes(done).c_str(),
-                                       text::HumanBytes(total).c_str()),
-                          text);
+    DrawProgressWithLabel(
+        PhasePrefix(ratio, text::HumanBytes(done) + L" / " + text::HumanBytes(total),
+                    PhaseRate(done)),
+        text);
 }
 
-void PhaseCount(long long done, long long total, const std::wstring& text) {
-    if (total <= 0) {
-        PhaseLine(text);
-        return;
+void PhaseRatio(double ratio, long long bytes, const std::wstring& text) {
+    // Held above the last value drawn. A stage can be announced again after its
+    // own file was deleted and rewritten, and a bar that steps backwards reads as
+    // a restart even when the run is healthy.
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+    if (ratio < g_phaseRatioHigh) ratio = g_phaseRatioHigh;
+    g_phaseRatioHigh = ratio;
+
+    std::wstring counters;
+    std::wstring rate;
+    if (bytes > 0) {
+        counters = text::HumanBytes(bytes);
+        rate = PhaseRate(bytes);
     }
-    if (done < 0) done = 0;
-    if (done > total) done = total;
-    const double ratio = (double)done / (double)total;
-    DrawProgressWithLabel(text::Format(L"  %s  [%s] %5.1f%%  %lld / %lld steps  ",
-                                       ElapsedClock().c_str(), Bar(ratio).c_str(),
-                                       ratio * 100.0, done, total),
-                          text);
+    DrawProgressWithLabel(PhasePrefix(ratio, counters, rate), text);
 }
 
 void PhaseDone() {
     g_phaseStart = 0;
+    g_phaseRateTime = 0;
+    g_phaseRateBytes = 0;
+    g_phaseRateSpeed = 0.0;
     ProgressDone();
 }
 
