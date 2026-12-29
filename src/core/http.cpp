@@ -13,7 +13,13 @@
 namespace winter::http {
 namespace {
 
-const wchar_t* kAgent = L"WINTER/1.0 (Windows Downloader and Debloater)";
+// The Microsoft delivery CDN binds a signed link to the User-Agent that asked
+// for the listing. UUP dump issues its file tables and aria2 scripts against
+// aria2's own agent, so anything else is answered with "Access Denied" even
+// though the URL is intact and unexpired. Sending the agent UUP dump expects
+// keeps one identity across the listing and every later download, which is what
+// the app bundle set needs: those links are only reachable this way.
+const wchar_t* kAgent = L"aria2/1.37.0";
 
 struct UrlParts {
     std::wstring host;
@@ -183,9 +189,21 @@ long long Download(const std::string& url, const std::wstring& path, Progress pr
         return -1;
     }
 
+    // The status is the single most useful fact about a refusal, so it is
+    // always carried out of here. A caller that prints only GetLastError ends
+    // up with a blank reason for every rejected link, which is what made an
+    // entire failed run look like a silent socket fault.
     const DWORD code = StatusOf(request);
     if (code != 200 && code != 206) {
-        error = text::FormatA("HTTP %lu", code);
+        wchar_t statusText[256] = {0};
+        DWORD statusSize = sizeof(statusText);
+        if (WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_TEXT, WINHTTP_HEADER_NAME_BY_INDEX,
+                                statusText, &statusSize, WINHTTP_NO_HEADER_INDEX) &&
+            statusText[0] != 0) {
+            error = text::FormatA("HTTP %lu %s", code, text::Narrow(statusText).c_str());
+        } else {
+            error = text::FormatA("HTTP %lu", code);
+        }
         WinHttpCloseHandle(request);
         return -1;
     }
@@ -243,7 +261,17 @@ long long Download(const std::string& url, const std::wstring& path, Progress pr
     CloseHandle(file);
     WinHttpCloseHandle(request);
 
-    if (failed && written == 0) return -1;
+    // Never hand back a bare failure. If the stream ended without an explicit
+    // fault but nothing was written, the reason is that the server sent no
+    // body, and saying so is better than an empty string in the log.
+    if (failed && written == 0) {
+        if (error.empty()) error = "transfer failed with no bytes written";
+        return -1;
+    }
+    if (written == 0 && have == 0) {
+        error = "the server sent an empty response";
+        return -1;
+    }
     return written;
 }
 
