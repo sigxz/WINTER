@@ -64,6 +64,11 @@ bool WriteConverterConfig(const std::wstring& dir, const ConvertOptions& options
     lines.push_back(L"LCUmsuExpand =0");
     lines.push_back(L"UpdtBootFiles=0");
     lines.push_back(L"ForceDism    =0");
+    // RefESD is not a speed switch, despite the name. The script documents it as
+    // "keep converted Reference ESDs": it caches the intermediate edition images
+    // so a later run can reuse them, and the first run pays extra capture time and
+    // disk for that cache. The switch that really removes work is wim2esd above,
+    // which gates the whole solid LZMS export at the end of the convert.
     lines.push_back(L"RefESD       =0");
     lines.push_back(L"SkipLCUmsu   =0");
     lines.push_back(L"SkipEdge     =0");
@@ -72,10 +77,18 @@ bool WriteConverterConfig(const std::wstring& dir, const ConvertOptions& options
     lines.push_back(L"AddDrivers   =0");
     lines.push_back(L"Drv_Source   =\\Drivers");
     lines.push_back(L"");
+    // The app block is written exactly as uupdump's own generated config writes
+    // it. AppsLevel and CustomList are not interchangeable: the script reads its
+    // app selection from CustomAppsList.txt whenever CustomList is non-zero, and
+    // that file ships beside the script listing Store, Store Purchase App,
+    // Security Health and Desktop App Installer. StubAppsFull stays 0 because
+    // that is what uupdump's package ships and what its converter is tested
+    // against; a stub Store is the converter's choice, not this file's.
     lines.push_back(L"[Store_Apps]");
     lines.push_back(L"SkipApps     =0");
     lines.push_back(L"AppsLevel    =0");
-    lines.push_back(L"CustomList   =");
+    lines.push_back(L"StubAppsFull =0");
+    lines.push_back(L"CustomList   =1");
 
     std::wstring text;
     for (const std::wstring& line : lines) {
@@ -110,17 +123,74 @@ struct ConvertWatch {
 
 // The converter's phases, in the order it announces them, so the live line can
 // say "3 / 8 steps" instead of a step name with no sense of how far along it is.
+//
+// This order is read from the script, not assumed. In AutoStart=1 the ISO path
+// lays out the media tree, exports install.wim, services that image (updates,
+// apps, cleanup), rebuilds winre and boot.wim, optionally exports a solid
+// install.esd, and only then writes the ISO. Cleaning up therefore happens in
+// the middle of the run, not at the end, and the solid export comes after the
+// boot image, not before it.
 const wchar_t* const kStages[] = {
     L"reading the package set",
     L"expanding the media tree",
-    L"adding .NET to the image",
+    L"building the install image",
     L"applying updates to the image",
+    L"cleaning up the image",
     L"servicing the boot image",
     L"compressing the image",
     L"authoring the ISO",
-    L"cleaning up the image",
 };
 const int kStageCount = (int)(sizeof(kStages) / sizeof(kStages[0]));
+
+// How the bar is divided between the stages. A stage count puts 12.5 percent on
+// each step, which is wrong by an order of magnitude: compressing the image is
+// most of the run and adding .NET is a rounding error. The weights below follow
+// the measured shape of a real convert, and refBytes is how much the stage is
+// expected to grow the file it writes, used to fill its own band smoothly rather
+// than in one jump when the next stage is announced.
+struct StageWeight {
+    double weight;
+    long long refBytes;
+};
+const StageWeight kStageWeights[] = {
+    {1.5, 0},                    // reading the package set
+    {6.0, 5000LL << 20},         // expanding the media tree
+    {13.0, 5200LL << 20},        // building the install image
+    {52.0, 3000LL << 20},        // applying updates to the image
+    {3.0, 0},                    // cleaning up the image
+    {7.0, 1200LL << 20},         // servicing the boot image
+    {7.0, 4800LL << 20},         // compressing the image
+    {10.5, 6000LL << 20},        // authoring the ISO
+};
+
+// Fraction of the whole run that the stages before `stage` account for.
+double StageBase(int stage) {
+    if (stage < 0) return 0.0;
+    if (stage > kStageCount) stage = kStageCount;
+    double total = 0.0;
+    for (int i = 0; i < kStageCount; ++i) total += kStageWeights[i].weight;
+    double before = 0.0;
+    for (int i = 0; i < stage && i < kStageCount; ++i) before += kStageWeights[i].weight;
+    return before / total;
+}
+
+// Share of the current stage's own band, from how much its file has grown since
+// the stage began. Written as growth / (growth + expected) so it never passes 1
+// and keeps moving when the real output turns out larger than expected.
+double StageFill(int stage, long long growth) {
+    if (stage < 0 || stage >= kStageCount) return 0.0;
+    const long long ref = kStageWeights[stage].refBytes;
+    if (ref <= 0 || growth <= 0) return 0.0;
+    return (double)growth / (double)(growth + ref);
+}
+
+double StageRatio(int stage, long long growth) {
+    if (stage < 0) stage = 0;
+    if (stage >= kStageCount) return 1.0;
+    double total = 0.0;
+    for (int i = 0; i < kStageCount; ++i) total += kStageWeights[i].weight;
+    return StageBase(stage) + kStageWeights[stage].weight / total * StageFill(stage, growth);
+}
 
 int StageIndex(const std::wstring& step) {
     for (int i = 0; i < kStageCount; ++i) {
@@ -144,15 +214,70 @@ void SinkLine(void* ctx, const std::string& line) {
         const char* needle;
         const wchar_t* step;
     };
+    // Only the converter's own section headers count, and only once the colour
+    // escape codes have been taken off them. Two failures came from matching raw
+    // text: `cleanup` also matched the config dump line "2 - Cleanup : Yes",
+    // which runs before any work has started and pinned the bar near the end, and
+    // `add-package` never appears because DISM is called without echoing its
+    // arguments. A header is the one place the script states which phase it is
+    // in, so that is all this reads.
+    std::string scan;
+    scan.reserve(low.size());
+    for (size_t i = 0; i < low.size(); ++i) {
+        if (low[i] == '\x1b') {
+            // Skip ESC [ ... <letter>; anything shorter is not an escape.
+            size_t j = i + 1;
+            if (j < low.size() && low[j] == '[') {
+                ++j;
+                while (j < low.size() && (isdigit((unsigned char)low[j]) || low[j] == ';')) ++j;
+                if (j < low.size()) i = j;
+            }
+            continue;
+        }
+        scan += low[i];
+    }
+    const size_t head = scan.find("=== ");
+    if (head == std::string::npos) {
+        // No header on this line: keep the tail for failure reports, nothing else.
+        std::lock_guard<std::mutex> guard(watch->lock);
+        watch->tail += line + "\n";
+        if (watch->tail.size() > (size_t)(8 << 10)) {
+            watch->tail.erase(0, watch->tail.size() - (size_t)(8 << 10));
+        }
+        return;
+    }
+    scan = scan.substr(head);
+
+    // Only headers that the script prints at a known point in this flow are
+    // listed. A few tempting ones are deliberately left out because the script
+    // prints them while it is still preparing: "Parsing Apps CompDB" and
+    // "Preparing Reference ESDs" both run before the install image is even
+    // created, so matching them would slam the bar forward in the first minute.
+    //
+    // The needles are prefixes, because the script expands variables in these
+    // strings: "Creating %WIMFILE%" reaches the console as "Creating
+    // install.wim", so matching on the fixed part is the only reliable way.
     static const Marker markers[] = {
-        {"detecting uup", L"reading the package set"},
-        {"extracting", L"expanding the media tree"},
-        {"netfx3", L"adding .NET to the image"},
-        {"add-package", L"applying updates to the image"},
-        {"boot.wim", L"servicing the boot image"},
-        {"wimlib", L"compressing the image"},
-        {"creating iso", L"authoring the ISO"},
-        {"cleanup", L"cleaning up the image"},
+        {"=== checking uup info", L"reading the package set"},
+        {"=== creating setup media", L"expanding the media tree"},
+        {"=== creating install", L"building the install image"},
+        {"=== adding apps", L"applying updates to the image"},
+        {"=== adding updates", L"applying updates to the image"},
+        {"=== adding defender update", L"applying updates to the image"},
+        {"=== adding lcu", L"applying updates to the image"},
+        {"=== remounting image", L"applying updates to the image"},
+        {"=== processing netfx3", L"applying updates to the image"},
+        {"=== servicing index", L"applying updates to the image"},
+        {"=== creating edition", L"applying updates to the image"},
+        {"=== updating install", L"applying updates to the image"},
+        {"=== running dism cleanup", L"cleaning up the image"},
+        {"=== creating winre.wim", L"servicing the boot image"},
+        {"=== adding winre.wim to", L"servicing the boot image"},
+        {"=== rebuilding boot.wim", L"servicing the boot image"},
+        {"=== creating boot.wim", L"servicing the boot image"},
+        {"=== converting install", L"compressing the image"},
+        {"=== splitting install", L"compressing the image"},
+        {"=== creating iso", L"authoring the ISO"},
     };
 
     std::lock_guard<std::mutex> guard(watch->lock);
@@ -162,7 +287,9 @@ void SinkLine(void* ctx, const std::string& line) {
     }
 
     for (const Marker& marker : markers) {
-        if (low.find(marker.needle) == std::string::npos) continue;
+        // Test the stripped copy, never the raw line: the script wraps every
+        // header in colour escapes, so the raw text never starts with "===".
+        if (scan.find(marker.needle) == std::string::npos) continue;
         const int stage = StageIndex(marker.step);
         if (stage < 0) continue;
         if (stage > watch->stage) watch->stage = stage;
@@ -176,11 +303,74 @@ struct LiveFile {
     const wchar_t* label;
 };
 
+// Where the converter mounts the image while it services it. The script uses
+// %_drv%\MountUUP, which is the system drive unless it was overridden.
+std::wstring MountFolder() {
+    wchar_t drive[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"SystemDrive", drive, MAX_PATH) > 0) {
+        return paths::Join(drive, L"MountUUP");
+    }
+    return L"C:\\MountUUP";
+}
+
+// Byte total under a folder. This is the only thing that grows while the
+// converter applies a package: DISM writes into the mount tree and install.wim
+// stays at its old size until the image is closed. Walking 180 thousand files is
+// not free, so the watcher calls this on a slower cadence than it redraws.
+long long DirBytes(const std::wstring& root) {
+    long long total = 0;
+    const std::wstring pattern = paths::Join(root, L"*");
+    WIN32_FIND_DATAW data = {};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (data.cFileName[0] == L'.' &&
+            (data.cFileName[1] == 0 ||
+             (data.cFileName[1] == L'.' && data.cFileName[2] == 0))) {
+            continue;
+        }
+        // Junctions are skipped: a link back into the tree would be counted
+        // twice and could loop forever.
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+
+        const std::wstring child = paths::Join(root, data.cFileName);
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            total += DirBytes(child);
+        } else {
+            total += ((long long)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+        }
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    return total;
+}
+
 // Whichever candidate was written most recently is the one being produced, so
 // its size is the number worth showing. A finished phase leaves its file behind
 // but stops growing, and the next phase takes over on its first write.
-bool SampleActive(const std::wstring& runtime, long long& size, std::wstring& label) {
+//
+// The converter exports the image to install.wim first and only then mounts and
+// services it. Between those two moments nothing is written at all: the file is
+// finished, and measuring its growth would freeze the bar. `freshSeconds` says
+// how recently the file changed, so the watcher can tell "still being written"
+// from "written, now being serviced" and fall back to the mount tree.
+long long FileAge(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return -1;
+    FILETIME now = {};
+    GetSystemTimeAsFileTime(&now);
+    const ULARGE_INTEGER write = {{data.ftLastWriteTime.dwLowDateTime,
+                                   data.ftLastWriteTime.dwHighDateTime}};
+    const ULARGE_INTEGER current = {{now.dwLowDateTime, now.dwHighDateTime}};
+    if (current.QuadPart <= write.QuadPart) return 0;
+    return (long long)((current.QuadPart - write.QuadPart) / 10000000ULL);
+}
+
+bool SampleActive(const std::wstring& runtime, long long& size, std::wstring& label,
+                  long long& freshSeconds) {
     const std::wstring sources = paths::Join(runtime, L"ISOFOLDER\\sources");
+    // The targets carry the edition key the build was asked for (clientpro), so
+    // the name is matched instead of guessed: install.wim, install.esd and any
+    // install_*.wim the converter writes for a multi-edition export.
     const LiveFile files[] = {
         {paths::Join(sources, L"install.wim"), L"writing the updated image"},
         {paths::Join(sources, L"boot.wim"), L"servicing the boot image"},
@@ -189,6 +379,7 @@ bool SampleActive(const std::wstring& runtime, long long& size, std::wstring& la
 
     size = 0;
     label.clear();
+    freshSeconds = -1;
     ULARGE_INTEGER newestWrite = {};
     bool found = false;
 
@@ -205,6 +396,7 @@ bool SampleActive(const std::wstring& runtime, long long& size, std::wstring& la
         found = true;
         size = ((long long)data.nFileSizeHigh << 32) | data.nFileSizeLow;
         label = name;
+        freshSeconds = FileAge(path);
     };
 
     for (const LiveFile& file : files) consider(file.path, file.label);
@@ -218,28 +410,80 @@ bool SampleActive(const std::wstring& runtime, long long& size, std::wstring& la
 
 DWORD WINAPI WatchProc(LPVOID param) {
     auto* watch = static_cast<ConvertWatch*>(param);
+
+    // Baseline for the file this stage is writing. A stage that swaps files (the
+    // boot image after the install image) shows a smaller size, which resets the
+    // baseline rather than letting the previous file's bytes fill the new band.
+    int lastStage = -1;
+    long long stageStart = 0;
+    long long mountStart = 0;   // mount tree size when this stage began
+    long long mountGrowth = 0;  // bytes the stage added to that tree
+    int ticks = 0;
+
     for (;;) {
         if (InterlockedCompareExchange(&watch->stop, 1, 1) != 0) break;
 
+        std::wstring step;
+        int stage = 0;
+        {
+            std::lock_guard<std::mutex> guard(watch->lock);
+            step = watch->step;
+            stage = watch->stage;
+        }
+
         long long size = 0;
         std::wstring label;
-        if (SampleActive(watch->runtime, size, label)) {
-            ui::PhaseProgress(size, 0, label);
+        long long freshSeconds = -1;
+        const bool sample = SampleActive(watch->runtime, size, label, freshSeconds);
+        // A file that has not changed for a while is finished, not in progress.
+        // The converter exports install.wim and then mounts that same file and
+        // works inside the mount tree for an hour, so treating a quiet file as
+        // "being written" would pin the bar exactly where the freeze used to be.
+        const bool writing = sample && freshSeconds >= 0 && freshSeconds <= 20;
+        if (stage != lastStage) {
+            lastStage = stage;
+            stageStart = 0;
+            mountStart = 0;
+            mountGrowth = 0;
+            ticks = 0;
+        }
+        if (writing) {
+            if (size < stageStart) stageStart = 0;
+            if (stageStart == 0) stageStart = size;
+        }
+
+        // While a package is applied the only thing that grows is the mount
+        // tree, so that is what is measured. The walk costs a few seconds of I/O,
+        // hence the slow cadence; DISM is CPU bound in the same window and barely
+        // notices, and the figure still moves far more than a frozen install.wim.
+        //
+        // Stages 2 to 4 are exactly where the converter mounts an image: building
+        // the install image, applying updates and apps, cleaning it up. The media
+        // tree stage is left out on purpose, because counting a copy that is
+        // still in progress would report growth the stage did not cause.
+        ++ticks;
+        if (!writing && stage >= 2 && stage <= 4 && (mountStart == 0 || ticks % 25 == 0)) {
+            const long long now = DirBytes(MountFolder());
+            if (now > 0) {
+                if (mountStart == 0 || now < mountStart) mountStart = now;
+                mountGrowth = now > mountStart ? now - mountStart : 0;
+            }
+        }
+
+        if (writing) {
+            const long long growth = size > stageStart ? size - stageStart : 0;
+            ui::PhaseRatio(StageRatio(stage, growth), size,
+                           !step.empty() ? step : label);
+        } else if (sample && !step.empty() && size > 0) {
+            // A finished file still makes a useful reading whenever there is
+            // nothing better: the ISO shrinks and grows as it is authored, and
+            // watching it beats showing a frozen step name with no number.
+            ui::PhaseRatio(StageRatio(stage, mountGrowth), mountGrowth > 0 ? mountGrowth : size,
+                           step);
+        } else if (step.empty()) {
+            ui::PhaseLine(L"preparing the media tree");
         } else {
-            std::wstring step;
-            int stage = 0;
-            {
-                std::lock_guard<std::mutex> guard(watch->lock);
-                step = watch->step;
-                stage = watch->stage;
-            }
-            if (step.empty()) {
-                ui::PhaseLine(L"preparing the media tree");
-            } else {
-                // A known stage counts; an unfamiliar one still gets the clock
-                // and its name rather than a bar that would have to guess.
-                ui::PhaseCount(stage + 1, kStageCount, step);
-            }
+            ui::PhaseRatio(StageRatio(stage, mountGrowth), mountGrowth, step);
         }
         Sleep(400);
     }

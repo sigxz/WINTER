@@ -32,6 +32,13 @@ struct Package {
     std::string sha1;
     std::string sha256;
     long long size = 0;
+
+    // False when size is only an approximation. The JSON API reports exact
+    // bytes, but the app pack page rounds to the nearest KiB, so a 19355 byte
+    // bundle is listed as "19 KiB" and works out 101 bytes too long. Comparing
+    // a download against a rounded figure rejects files that are complete and
+    // correct, so verification falls back to the hash alone.
+    bool sizeExact = true;
 };
 
 // Full-image test, exported so the UI can explain what was filtered out.
@@ -46,5 +53,10 @@ bool LoadEditions(const std::string& uuid, const std::string& lang, std::vector<
 // The authoritative list for one build/language/edition selection.
 bool LoadPackages(const std::string& uuid, const std::string& lang, const std::string& edition,
                   std::vector<Package>& out, std::string& error);
+
+// The Store app set, which UUP dump ships as a second download separate from the
+// OS packages. The converter only runs its app pass when UUPs holds app bundles,
+// so a build made without this list comes out with no Store payload.
+bool LoadAppPackages(const std::string& uuid, std::vector<Package>& out, std::string& error);
 
 }  // namespace winter::uup

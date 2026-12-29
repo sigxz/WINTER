@@ -1,6 +1,8 @@
 #include "iso/uup_catalog.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <regex>
 
 #include "core/http.h"
@@ -271,6 +273,182 @@ bool LoadPackages(const std::string& uuid, const std::string& lang, const std::s
 
     if (out.empty()) {
         error = "the package list came back empty";
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+std::string Trim(const std::string& s) {
+    size_t begin = 0;
+    size_t end = s.size();
+    while (begin < end && (s[begin] == ' ' || s[begin] == '\t' || s[begin] == '\r')) ++begin;
+    while (end > begin && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r')) --end;
+    return s.substr(begin, end - begin);
+}
+
+bool IsHex40(const std::string& s) {
+    if (s.size() != 40) return false;
+    for (char c : s) {
+        if (!isxdigit((unsigned char)c)) return false;
+    }
+    return true;
+}
+
+// uupdump's own downloader does not read the app page. It asks get.php for the
+// aria2 script (&aria2=2) and hands that file straight to aria2c, which is the
+// behaviour this mirrors. A record is three lines:
+//   http://tlu.dl.delivery.mp.microsoft.com/...
+//     out=Microsoft.WindowsStore_8wekyb3d8bbwe.msixbundle
+//     checksum=sha-1=0f3b...
+void ParseAria2Script(const std::string& body, std::vector<Package>& out) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start <= body.size()) {
+        const size_t end = body.find('\n', start);
+        const size_t stop = end == std::string::npos ? body.size() : end;
+        lines.push_back(Trim(body.substr(start, stop - start)));
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+
+    Package current;
+    bool haveUrl = false;
+    for (const std::string& line : lines) {
+        if (line.empty()) {
+            if (haveUrl && !current.name.empty() && IsHex40(current.sha1)) out.push_back(current);
+            current = Package();
+            haveUrl = false;
+            continue;
+        }
+        if (line.compare(0, 4, "http") == 0) {
+            current.url = line;
+            haveUrl = true;
+        } else if (line.compare(0, 4, "out=") == 0) {
+            current.name = Trim(line.substr(4));
+        } else if (line.compare(0, 9, "checksum=") == 0) {
+            const std::string value = Trim(line.substr(9));
+            if (value.compare(0, 6, "sha-1=") == 0) current.sha1 = value.substr(6);
+            if (value.compare(0, 7, "sha-256=") == 0) current.sha256 = value.substr(7);
+        }
+    }
+    if (haveUrl && !current.name.empty() && IsHex40(current.sha1)) out.push_back(current);
+}
+
+// The aria2 script carries no sizes, and the JSON API refuses edition=app with
+// UNSUPPORTED_COMBINATION, so the only figure available before the bytes land is
+// the one the app page prints beside each file. That page rounds to the nearest
+// KiB, which is enough for a progress total and useless as a completeness test:
+// the hash stays the only gate. A row looks like:
+//   <a href="URL">NAME</a></td><td ...>DATE UTC</td>
+//   <td ...><code>SHA1</code></td><td ...>412 KiB</td>
+void ParseAppTable(const std::string& body, std::vector<Package>& out) {
+    const std::string anchor = "<a href=\"";
+    size_t pos = 0;
+    while ((pos = body.find(anchor, pos)) != std::string::npos) {
+        const size_t urlStart = pos + anchor.size();
+        const size_t urlEnd = body.find('"', urlStart);
+        if (urlEnd == std::string::npos) break;
+        pos = urlEnd + 1;
+
+        // The visible text of the link is the file name in UUPs.
+        const size_t nameStart = body.find('>', urlEnd);
+        if (nameStart == std::string::npos) break;
+        const size_t nameEnd = body.find('<', nameStart);
+        if (nameEnd == std::string::npos) break;
+
+        Package pkg;
+        pkg.url = body.substr(urlStart, urlEnd - urlStart);
+        pkg.name = Trim(body.substr(nameStart + 1, nameEnd - nameStart - 1));
+        if (pkg.name.empty() || pkg.url.empty()) continue;
+
+        // The hash is the only 40 character hex run in the row, and the size is
+        // the only value with a unit. Reading them from the same window keeps a
+        // row that lost a column from borrowing its neighbour's values.
+        const size_t windowEnd = (std::min)(body.size(), nameEnd + 600);
+        const std::string row = body.substr(nameEnd, windowEnd - nameEnd);
+
+        if (const size_t code = row.find("<code>"); code != std::string::npos) {
+            const size_t codeEnd = row.find("</code>", code);
+            if (codeEnd != std::string::npos) {
+                pkg.sha1 = Trim(row.substr(code + 6, codeEnd - code - 6));
+            }
+        }
+
+        static const char* units[] = {" KiB", " MiB", " GiB", " B"};
+        static const double scale[] = {1024.0, 1024.0 * 1024.0, 1024.0 * 1024.0 * 1024.0, 1.0};
+        for (int i = 0; i < 4; ++i) {
+            const size_t unit = row.find(units[i]);
+            if (unit == std::string::npos) continue;
+            // The number sits immediately before the unit, so walk back over the
+            // digits and the decimal point rather than searching forwards for a
+            // figure that belongs to the date column.
+            size_t begin = unit;
+            while (begin > 0 && (isdigit((unsigned char)row[begin - 1]) || row[begin - 1] == '.')) {
+                --begin;
+            }
+            if (begin == unit) break;
+            pkg.size = (long long)(atof(row.substr(begin, unit - begin).c_str()) * scale[i]);
+            pkg.sizeExact = false;
+            break;
+        }
+
+        out.push_back(pkg);
+        pos = nameEnd;
+    }
+
+    // The page carries footer links to the uupdump source repository beside the
+    // file table. They share the anchor shape but have no hash, so anything
+    // without a full SHA-1 is page chrome and dropped.
+    out.erase(std::remove_if(out.begin(), out.end(),
+                             [](const Package& p) { return !IsHex40(p.sha1); }),
+              out.end());
+}
+
+}  // namespace
+
+// The Store apps are not part of the OS package list. UUP dump publishes them as
+// a second download of their own, and uupdump's own generated script fetches
+// that one before the OS set. Without it UUPs never holds a single .appx, the
+// converter's app pass never opens, and the built image installs with no Store,
+// no Store Purchase App and no Desktop App Installer.
+//
+// The JSON API answers UNSUPPORTED_COMBINATION for edition=app, so the list has
+// to come from get.php. The aria2 script is the source, for the same reason
+// uupdump uses it: it is the exact list uupdump itself downloads, in its order,
+// with its checksums. The app page is read afterwards only for its rounding
+// sizes, so the progress row has a total to divide by.
+bool LoadAppPackages(const std::string& uuid, std::vector<Package>& out, std::string& error) {
+    out.clear();
+    const std::string base = "https://uupdump.net/get.php?id=" + http::UrlEncode(uuid) +
+                             "&pack=neutral&edition=app";
+    const http::Response script = http::Get(base + "&aria2=2");
+    if (!script.ok()) {
+        error = text::FormatA("app pack script unavailable (HTTP %d)", script.status);
+        return false;
+    }
+    ParseAria2Script(script.body, out);
+
+    // The page is a convenience, not a dependency: if it is throttled the run
+    // still proceeds and the row divides by the bytes found on disk instead.
+    const http::Response page = http::Get(base);
+    if (page.ok()) {
+        std::vector<Package> rows;
+        ParseAppTable(page.body, rows);
+        for (Package& pkg : out) {
+            for (const Package& row : rows) {
+                if (row.name == pkg.name && row.size > 0) {
+                    pkg.size = row.size;
+                    pkg.sizeExact = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (out.empty()) {
+        error = "the app pack list came back empty";
         return false;
     }
     return true;
