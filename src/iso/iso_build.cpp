@@ -12,6 +12,7 @@
 #include "core/paths.h"
 #include "core/proc.h"
 #include "core/text.h"
+#include "image/debloat.h"
 #include "iso/uup_convert.h"
 
 namespace winter::isobuild {
@@ -331,6 +332,83 @@ bool ExportMedia(const std::wstring& imageFile, int index, const std::wstring& t
     return true;
 }
 
+// Deletes whole paths from an image file.
+//
+// The live mount is the wrong place for this. DISM keeps every serviced file
+// open, so DeleteFileW answers access denied for all of them, and a debloat run
+// that reported nine leftovers could not remove a single one. The image file
+// itself carries no such lock, and wimlib rewrites it in one pass.
+//
+// Each path is checked before it is deleted, because wimlib stops the whole
+// batch at the first path that is not there. A trimmed image that never carried
+// one of these is clean, not broken, so an absent path is skipped quietly.
+bool StripImagePaths(const std::wstring& imageFile, const std::vector<std::wstring>& imagePaths,
+                     std::vector<std::wstring>& removed, std::vector<std::wstring>& failed,
+                     std::string& error) {
+    removed.clear();
+    failed.clear();
+
+    if (!fs::FileExists(imageFile)) {
+        error = "the image file is gone";
+        return false;
+    }
+
+    std::string toolError;
+    const std::wstring tools = ToolDir(toolError);
+    if (tools.empty()) {
+        error = toolError;
+        return false;
+    }
+    const std::wstring wimlib = Tool(tools, L"wimlib-imagex.exe", toolError);
+    if (wimlib.empty()) {
+        error = toolError;
+        return false;
+    }
+
+    // One update call per path. A batch through stdin is faster, but it cannot
+    // say which path failed and stops at the first one, which would leave the
+    // rest of a real removal undone because of a path that was never there.
+    for (const std::wstring& path : imagePaths) {
+        std::wstring probe = L"--path=\\";
+        probe += path;
+
+        const std::vector<std::wstring> present = {L"dir", imageFile, L"1", probe};
+        const proc::Result found = proc::Run(wimlib, present, std::wstring(), true);
+        if (found.exitCode != 0) continue;  // not in this image: nothing to remove
+
+        std::wstring command = L"--command=delete --recursive /";
+        std::wstring slashed = path;
+        for (wchar_t& c : slashed) {
+            if (c == L'\\') c = L'/';
+        }
+        command += slashed;
+
+        const std::vector<std::wstring> args = {L"update", imageFile, command, L"--check"};
+        const proc::Result result = proc::Run(wimlib, args, std::wstring(), true);
+        if (result.exitCode != 0) {
+            failed.push_back(path);
+            log::Step(L"debloat: strip " + path, result.exitCode,
+                      text::Widen(text::Narrow(proc::ErrorTail(result.stdoutText +
+                                                               result.stderrText, 4))));
+            continue;
+        }
+
+        // Read back instead of assuming: a delete that reported success and
+        // left the path behind would make every later run look clean.
+        const proc::Result after = proc::Run(wimlib, present, std::wstring(), true);
+        if (after.exitCode == 0) {
+            failed.push_back(path);
+            log::Step(L"debloat: strip " + path, 1, L"path survived the delete");
+            continue;
+        }
+
+        removed.push_back(path);
+        log::Step(L"debloat: strip " + path, 0, imageFile);
+    }
+
+    return failed.empty();
+}
+
 Preflight Inspect(const std::wstring& mediaIso) {
     Preflight out;
     if (!fs::FileExists(mediaIso)) {
@@ -496,6 +574,25 @@ Result Build(const std::wstring& mediaIso, const std::wstring& mountDir,
         log::Step(L"build: capture", 1, text::Widen(error));
         fs::RemoveTree(stage);
         return outcome;
+    }
+
+    // The same leftovers the stick strips. A build is often made from an image
+    // that was never written to a stick, so it cannot rely on the save having
+    // cleaned things up.
+    {
+        std::vector<std::wstring> paths;
+        for (const debloat::Leftover& leftover : debloat::LeftoverTargets()) {
+            paths.push_back(leftover.path);
+        }
+        std::vector<std::wstring> removed;
+        std::vector<std::wstring> failed;
+        std::string stripError;
+        if (!StripImagePaths(wimPath, paths, removed, failed, stripError)) {
+            outcome.tail = "could not clear the app leftovers: " + stripError;
+            log::Step(L"build: strip", 1, text::Widen(stripError));
+            fs::RemoveTree(stage);
+            return outcome;
+        }
     }
 
     Stage(L"preparing the installation image", notify, ctx);

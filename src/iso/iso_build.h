@@ -10,6 +10,7 @@
 // tree: that ISO is unpacked, its install image replaced, and the result is
 // imaged with the same boot sectors the original used.
 #include <string>
+#include <vector>
 
 namespace winter::isobuild {
 
@@ -101,5 +102,16 @@ bool CaptureMedia(const std::wstring& mountDir, const std::wstring& target,
 // the real data.
 bool ExportMedia(const std::wstring& imageFile, int index, const std::wstring& target,
                  std::string& error);
+
+// Deletes whole paths from an image file, for the leftovers a package removal
+// leaves behind. The image file is the only safe place for this: DISM holds
+// every file in a live mount open, so the same delete fails there with access
+// denied. Paths are image-relative with backslashes, as in
+// Windows\PolicyDefinitions\WindowsStore.admx. Paths that are not in the image
+// are skipped, never reported as failures, and the result is read back so a
+// path that survived is named instead of assumed gone.
+bool StripImagePaths(const std::wstring& imageFile, const std::vector<std::wstring>& imagePaths,
+                     std::vector<std::wstring>& removed, std::vector<std::wstring>& failed,
+                     std::string& error);
 
 }  // namespace winter::isobuild
