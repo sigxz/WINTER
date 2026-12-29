@@ -1,11 +1,5 @@
 <p align="center">
-<strong>███████ ███████
-███████ ███████
-███████ ███████
-
-███████ ███████
-███████ ███████
-███████ ███████</strong>
+<img src="assets/winter.png" width="128" alt="WINTER">
 </p>
 
 <p align="center">
