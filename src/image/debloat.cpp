@@ -136,6 +136,7 @@ const char* const kSafeBloatApps[] = {
     "microsoft.screensketch",
     "microsoft.ppiprojection",
     "microsoft.windows.devhome",
+    "microsoftwindows.crossdevice",
     "microsoft.spotifyab",
     "microsoft.netflix",
     "microsoft.tiktok",
@@ -827,6 +828,34 @@ std::vector<Leftover> LeftoverTargets() {
         {L"Windows\\PolicyDefinitions\\en-US\\WindowsStore.adml", false, L"store policy text"},
         {L"Windows\\SystemResources\\Windows.SystemToast.Calling", true,
          L"phone toast artwork"},
+
+        // Inbox accessibility tools are Win32 programs with Start menu
+        // shortcuts, not provisioned packages, so no tier can reach them. The
+        // launchers and shortcuts are dropped from the image; the Client.Core
+        // package that hosts Live Captions and Voice Access stays intact.
+        {L"Windows\\System32\\LiveCaptions.exe", false, L"Live Captions"},
+        {L"Windows\\System32\\VoiceAccess.exe", false, L"Voice Access"},
+        {L"Windows\\System32\\Magnify.exe", false, L"Magnifier"},
+        {L"Windows\\SysWOW64\\Magnify.exe", false, L"Magnifier"},
+        {L"Windows\\System32\\en-US\\Magnify.exe.mui", false, L"Magnifier"},
+        {L"Windows\\System32\\Narrator.exe", false, L"Narrator"},
+        {L"Windows\\System32\\en-US\\Narrator.exe.mui", false, L"Narrator"},
+        {L"Windows\\System32\\NarratorMCAT", true, L"Narrator"},
+        {L"Windows\\System32\\NarratorControlTemplates.xml", false, L"Narrator"},
+        {L"Windows\\System32\\NarratorControlTemplates.xsd", false, L"Narrator"},
+        {L"Windows\\System32\\en-US\\VoiceAccess.exe.mui", false, L"Voice Access"},
+        {L"Users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\"
+         L"Accessibility\\LiveCaptions.lnk",
+         false, L"Live Captions shortcut"},
+        {L"Users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\"
+         L"Accessibility\\Magnify.lnk",
+         false, L"Magnifier shortcut"},
+        {L"Users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\"
+         L"Accessibility\\Narrator.lnk",
+         false, L"Narrator shortcut"},
+        {L"Users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\"
+         L"Accessibility\\VoiceAccess.lnk",
+         false, L"Voice Access shortcut"},
     };
 
     std::vector<Leftover> out;
@@ -897,6 +926,10 @@ const RegValue kConsumerPolicy[] = {
     {L"DisableConsumerAccountStateContent", L"REG_DWORD", L"1"},
     {L"DisableCloudOptimizedContent", L"REG_DWORD", L"1"},
     {L"DisableSoftLanding", L"REG_DWORD", L"1"},
+    // Get Started is hosted by MicrosoftWindows.Client.CBS (WebExperienceHost),
+    // a core package that cannot be removed. The host reads this policy and
+    // stays off; the separate Microsoft.GetStarted appx is already stripped.
+    {L"DisableGetStarted", L"REG_DWORD", L"1"},
 };
 
 // OOBE no-network bypass. 24H2 dropped the BypassNRO.cmd script, but the value
@@ -950,27 +983,40 @@ const RegValue kStorePolicy[] = {
 // Windows Update's OOBE expedited app updaters. Setup runs these before the
 // first sign-in and before the consumer-feature switches are honoured, and they
 // fetch apps straight from Windows Update even when the image does not carry
-// them. New Outlook and Dev Home arrive this way on a freshly installed 24H2
-// machine, so the two updater entries are removed from the image.
+// them. New Outlook, Dev Home and Mobile devices arrive this way on a freshly
+// installed 24H2 machine, so their updater entries are removed from the image.
 const wchar_t* const kOobeUpdaters[] = {
     L"Microsoft\\WindowsUpdate\\Orchestrator\\UScheduler_Oobe\\OutlookUpdate",
     L"Microsoft\\WindowsUpdate\\Orchestrator\\UScheduler_Oobe\\DevHomeUpdate",
+    L"Microsoft\\WindowsUpdate\\Orchestrator\\UScheduler_Oobe\\CrossDeviceUpdate",
     L"Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Orchestrator\\UScheduler\\OutlookUpdate",
     L"Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Orchestrator\\UScheduler\\DevHomeUpdate",
+    L"Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Orchestrator\\UScheduler\\CrossDeviceUpdate",
 };
 
-// Deletes one updater entry if the image carries it. A missing entry is fine:
-// older builds do not ship every updater, and the CurrentVersion copy only
+// Accessibility tools register themselves here so the Ease of Access centre
+// and OOBE can find them. The launchers are stripped from the image; dropping
+// the registrations too keeps the disabled tools out of those lists.
+const wchar_t* const kAccessibilityKeys[] = {
+    L"Microsoft\\Windows NT\\CurrentVersion\\Accessibility\\ATs\\LiveCaptions",
+    L"Microsoft\\Windows NT\\CurrentVersion\\Accessibility\\ATs\\magnifierpane",
+    L"Microsoft\\Windows NT\\CurrentVersion\\Accessibility\\ATs\\Narrator",
+    L"Microsoft\\Windows NT\\CurrentVersion\\Accessibility\\ATs\\VoiceAccess",
+};
+
+// Deletes one key if the image carries it. A missing key is fine: older builds
+// do not ship every updater or registration, and the CurrentVersion copy only
 // exists on an image that has already booted once.
-bool RemoveOobeUpdater(const std::wstring& root, const std::wstring& subKey) {
+bool RemoveKeyIfPresent(const std::wstring& root, const std::wstring& subKey,
+                        const wchar_t* what) {
     const std::wstring key = root + L"\\" + subKey;
     if (RunReg({L"query", key}).exitCode != 0) return true;
     const proc::Result removed = RunReg({L"delete", key, L"/f"});
     if (removed.exitCode != 0) {
-        log::Step(L"debloat: OOBE app updater", removed.exitCode, key);
+        log::Step(std::wstring(L"debloat: ") + what, removed.exitCode, key);
         return false;
     }
-    log::Step(L"debloat: OOBE app updater removed", 0, subKey);
+    log::Step(std::wstring(L"debloat: ") + what + L" removed", 0, subKey);
     return true;
 }
 
@@ -1154,10 +1200,13 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                                        L"CrossDeviceResume policy");
                 }
                 // The switches above cannot stop an app Windows Update installs
-                // during OOBE itself. Drop the Outlook and Dev Home updater
-                // entries so Setup has nothing to fetch for them.
+                // during OOBE itself. Drop the Outlook, Dev Home and Mobile
+                // devices updater entries so Setup has nothing to fetch.
                 for (const wchar_t* updater : kOobeUpdaters) {
-                    if (!RemoveOobeUpdater(root, updater)) ++bad;
+                    if (!RemoveKeyIfPresent(root, updater, L"OOBE app updater")) ++bad;
+                }
+                for (const wchar_t* registration : kAccessibilityKeys) {
+                    if (!RemoveKeyIfPresent(root, registration, L"accessibility registration")) ++bad;
                 }
                 return bad;
             },

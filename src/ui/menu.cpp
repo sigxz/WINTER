@@ -409,14 +409,20 @@ bool SaveMount(Session& s, std::string& error) {
         // is already written and the user's work is safe either way.
         if (isobuild::StripImagePaths(entry.imageFile, paths, removed, failed, stripError)) {
             for (size_t i = 0; i < paths.size(); ++i) {
-                if (std::find(removed.begin(), removed.end(), paths[i]) != removed.end()) {
+                if (std::find(removed.begin(), removed.end(), paths[i]) == removed.end()) continue;
+                if (std::find(s.debStripped.begin(), s.debStripped.end(), labels[i]) ==
+                    s.debStripped.end()) {
                     s.debStripped.push_back(labels[i]);
                 }
             }
         } else {
             for (const std::wstring& bad : failed) {
                 for (size_t i = 0; i < paths.size(); ++i) {
-                    if (paths[i] == bad) s.debStuck.push_back(labels[i]);
+                    if (paths[i] != bad) continue;
+                    if (std::find(s.debStuck.begin(), s.debStuck.end(), labels[i]) ==
+                        s.debStuck.end()) {
+                        s.debStuck.push_back(labels[i]);
+                    }
                 }
             }
             log::Step(L"debloat: strip on save", 1, text::Widen(stripError));
@@ -2735,12 +2741,11 @@ int Run() {
                 if (!session.debStripped.empty() || !session.debStuck.empty()) {
                     Blank();
                     if (!session.debStripped.empty()) {
-                        Detail(text::Format(L"%d app leftovers cleared:",
-                                            (int)session.debStripped.size()));
+                        Detail(text::Format(L"%d extras cleared:", (int)session.debStripped.size()));
                         for (const std::wstring& name : session.debStripped) Detail(L"  " + name);
                     }
                     if (!session.debStuck.empty()) {
-                        Warn(text::Format(L"%d leftovers would not go:", (int)session.debStuck.size()));
+                        Warn(text::Format(L"%d extras would not go:", (int)session.debStuck.size()));
                         for (const std::wstring& name : session.debStuck) Detail(L"  " + name);
                     }
                 }

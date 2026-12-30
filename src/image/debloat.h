@@ -56,13 +56,14 @@ bool ParseSelection(const std::wstring& raw, size_t count, std::vector<size_t>& 
 // name the exact package that failed.
 bool Apply(Category category, const std::wstring& mountDir, const Item& item, std::string& error);
 
-// One leftover a consumer app leaves behind: the shell hook, the policy
-// template and the toast artwork all outlive their package, and DISM never
-// reports them. Kept as image-relative paths because they are removed from the
-// image file, never from a live mount: DISM holds those files open and refuses
-// the delete with access denied. Never a file that belongs to a package the
-// image keeps: the registration would stay and the shell would report the
-// missing executable at every logon.
+// One leftover a consumer app leaves behind, or one inbox tool the debloated
+// image drops: the shell hook, the policy template, the toast artwork and the
+// accessibility launchers all outlive their package or have no package at all,
+// and DISM never reports them. Kept as image-relative paths because they are
+// removed from the image file, never from a live mount: DISM holds those files
+// open and refuses the delete with access denied. Never a file that belongs to
+// a package the image keeps: the registration would stay and the shell would
+// report the missing executable at every logon.
 struct Leftover {
     std::wstring path;   // image-relative, as in Windows\SystemApps\...
     std::wstring label;  // what the screen calls it
@@ -77,17 +78,20 @@ std::vector<Leftover> LeftoverTargets();
 // runs it on the first sign in and OneDrive comes back on a debloated image.
 std::vector<Leftover> OneDriveTargets();
 
-inline constexpr const wchar_t* kStripLabel = L"app leftovers";
+inline constexpr const wchar_t* kStripLabel = L"app leftovers and extras";
 
 // The registry switches behind "apps installed themselves". A stock image
 // carries none of the consumer appx packages: Windows stages them after
 // install, from first logon and from the Content Delivery Manager, on both the
 // machine hive and every new profile. Removing packages therefore cannot stop
-// it, while these values do. The OOBE expedited app updaters for new Outlook
-// and Dev Home are removed from the same hive for the same reason: Setup runs
-// them before any of these switches are read and fetches both apps from
-// Windows Update. Written into the mounted image so the stick carries them
-// before Setup ever runs.
+// it, while these values do. The OOBE expedited app updaters for new Outlook,
+// Dev Home and Mobile devices are removed from the same hive for the same
+// reason: Setup runs them before any of these switches are read and fetches
+// the apps from Windows Update. The accessibility tool registrations are
+// dropped there as well, alongside the launchers stripped from the image, and
+// the Get Started policy is written so the core Client.CBS host stays off.
+// Written into the mounted image so the stick carries them before Setup ever
+// runs.
 bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& applied,
                      std::vector<std::wstring>& failed);
 
