@@ -65,10 +65,12 @@ consumer app-staging switches are written into the machine and every profile
 hive, removed packages get their `Deprovisioned` record, and the OOBE updater
 entries that fetch new Outlook, Dev Home and Mobile devices are deleted from the
 image. The inbox accessibility tools (Live Captions, Magnifier, Narrator and
-Voice Access) are stripped from the image, Get Started is turned off by policy,
-and Mobile devices is in the safe-bloat list. The Wi-Fi and Ethernet driver
-packages are kept as core, so OOBE can stay online while still offering the
-offline account bypass.
+Voice Access) are stripped from the image, Get Started and desktop stickers are
+turned off by policy, and Family Safety and Mobile devices are in the safe-bloat
+list. Windows Spotlight stays available in Personalization: the policies that
+hid it are no longer written and are removed from images that carry them.
+The Wi-Fi and Ethernet driver packages are kept as core, so OOBE can stay online
+while still offering the offline account bypass.
 
 ## Write USB
 

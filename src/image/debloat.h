@@ -89,9 +89,10 @@ inline constexpr const wchar_t* kStripLabel = L"app leftovers and extras";
 // reason: Setup runs them before any of these switches are read and fetches
 // the apps from Windows Update. The accessibility tool registrations are
 // dropped there as well, alongside the launchers stripped from the image, and
-// the Get Started policy is written so the core Client.CBS host stays off.
-// Written into the mounted image so the stick carries them before Setup ever
-// runs.
+// the Get Started and desktop stickers policies are written so their core
+// Client.CBS hosts stay off. The old policies that hid Windows Spotlight are
+// deleted rather than written. Written into the mounted image so the stick
+// carries them before Setup ever runs.
 bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& applied,
                      std::vector<std::wstring>& failed);
 

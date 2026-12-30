@@ -122,6 +122,7 @@ const char* const kSafeBloatApps[] = {
     "microsoft.windowscommunicationsapps",
     "microsoft.microsoftofficehub",
     "microsoft.outlookforwindows",
+    "microsoftcorporationii.microsoftfamily",
     "microsoft.skypeapp",
     "microsoft.yourphone",
     "microsoft.microsoftpeople",
@@ -919,11 +920,15 @@ const RegValue kConsumer[] = {
 };
 
 // Windows Spotlight shares this store with the app staging switches, and these
-// four values are the ones it reads. Zeroing them along with the rest took the
+// values are the ones it reads. Zeroing them along with the rest took the
 // "Windows spotlight" choice out of Settings and left a plain picture on the
-// lock screen and the desktop, so they are kept on while the switches stay off.
+// lock screen and the desktop. FeatureManagementEnabled and
+// SubscribedContentEnabled are its content and subscription switches; they are
+// kept on while the individual staging values stay off.
 const RegValue kSpotlight[] = {
     {L"ContentDeliveryAllowed", L"REG_DWORD", L"1"},
+    {L"FeatureManagementEnabled", L"REG_DWORD", L"1"},
+    {L"SubscribedContentEnabled", L"REG_DWORD", L"1"},
     {L"RotatingLockScreenEnabled", L"REG_DWORD", L"1"},
     {L"RotatingLockScreenOverlayEnabled", L"REG_DWORD", L"1"},
     {L"SubscribedContent-338387Enabled", L"REG_DWORD", L"1"},
@@ -932,12 +937,18 @@ const RegValue kSpotlight[] = {
 const RegValue kConsumerPolicy[] = {
     {L"DisableWindowsConsumerFeatures", L"REG_DWORD", L"1"},
     {L"DisableConsumerAccountStateContent", L"REG_DWORD", L"1"},
-    {L"DisableCloudOptimizedContent", L"REG_DWORD", L"1"},
-    {L"DisableSoftLanding", L"REG_DWORD", L"1"},
     // Get Started is hosted by MicrosoftWindows.Client.CBS (WebExperienceHost),
     // a core package that cannot be removed. The host reads this policy and
     // stays off; the separate Microsoft.GetStarted appx is already stripped.
     {L"DisableGetStarted", L"REG_DWORD", L"1"},
+};
+
+// DisableCloudOptimizedContent and DisableSoftLanding were written here before,
+// but they also hide Windows Spotlight from Personalization. They are removed
+// from an image that already carries them instead of being written again.
+const wchar_t* const kStaleCloudPolicies[] = {
+    L"DisableCloudOptimizedContent",
+    L"DisableSoftLanding",
 };
 
 // OOBE no-network bypass. 24H2 dropped the BypassNRO.cmd script, but the value
@@ -966,6 +977,17 @@ const RegValue kPreventEncryption[] = {
 // Windows silently ignores it.
 const RegValue kPolicyValue[] = {
     {L"value", L"REG_DWORD", L"1"},
+};
+
+const RegValue kPolicyZero[] = {
+    {L"value", L"REG_DWORD", L"0"},
+};
+
+// Desktop stickers: the device policy area is Stickers and the policy is
+// EnableStickers. The default key carries the schema; the enforced copy is the
+// value under current\device. Setting it off keeps the sticker editor off.
+const RegValue kStickerPolicy[] = {
+    {L"EnableStickers", L"REG_DWORD", L"0"},
 };
 
 // The enforced copy is kept under the profile's SID, and a user-scoped policy is
@@ -1025,6 +1047,21 @@ bool RemoveKeyIfPresent(const std::wstring& root, const std::wstring& subKey,
         return false;
     }
     log::Step(std::wstring(L"debloat: ") + what + L" removed", 0, subKey);
+    return true;
+}
+
+// Deletes one value from a key the image carries, when it is there. Used for
+// switches this build no longer writes but an older image may still have.
+bool RemoveValueIfPresent(const std::wstring& root, const std::wstring& subKey,
+                          const wchar_t* name, const wchar_t* what) {
+    const std::wstring key = root + L"\\" + subKey;
+    if (RunReg({L"query", key, L"/v", name}).exitCode != 0) return true;
+    const proc::Result removed = RunReg({L"delete", key, L"/v", name, L"/f"});
+    if (removed.exitCode != 0) {
+        log::Step(std::wstring(L"debloat: ") + what, removed.exitCode, name);
+        return false;
+    }
+    log::Step(std::wstring(L"debloat: ") + what + L" removed", 0, name);
     return true;
 }
 
@@ -1180,9 +1217,23 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                                    kConsumerPolicy,
                                    sizeof(kConsumerPolicy) / sizeof(kConsumerPolicy[0]),
                                    L"consumer policy");
+                for (const wchar_t* stale : kStaleCloudPolicies) {
+                    if (!RemoveValueIfPresent(root, L"Policies\\Microsoft\\Windows\\CloudContent",
+                                              stale, L"cloud content policy")) {
+                        ++bad;
+                    }
+                }
                 bad += WriteValues(root, L"Policies\\Microsoft\\WindowsStore", kStorePolicy,
                                    sizeof(kStorePolicy) / sizeof(kStorePolicy[0]),
                                    L"store auto install");
+                bad += WriteValues(root,
+                                   L"Microsoft\\PolicyManager\\default\\Stickers\\EnableStickers",
+                                   kPolicyZero, sizeof(kPolicyZero) / sizeof(kPolicyZero[0]),
+                                   L"desktop stickers policy");
+                bad += WriteValues(root, L"Microsoft\\PolicyManager\\current\\device\\Stickers",
+                                   kStickerPolicy,
+                                   sizeof(kStickerPolicy) / sizeof(kStickerPolicy[0]),
+                                   L"desktop stickers policy");
                 bad += WriteValues(root, L"Microsoft\\Windows\\CurrentVersion\\OOBE",
                                    kOOBEKeys,
                                    sizeof(kOOBEKeys) / sizeof(kOOBEKeys[0]),
