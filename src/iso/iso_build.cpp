@@ -584,6 +584,12 @@ Result Build(const std::wstring& mediaIso, const std::wstring& mountDir,
         for (const debloat::Leftover& leftover : debloat::LeftoverTargets()) {
             paths.push_back(leftover.path);
         }
+        // OneDrive's installer is stripped unconditionally, exactly as the save
+        // and the stick do: a build made from an image that was never written
+        // to a stick would otherwise carry a copy OOBE runs on first sign in.
+        for (const debloat::Leftover& leftover : debloat::OneDriveTargets()) {
+            paths.push_back(leftover.path);
+        }
         std::vector<std::wstring> removed;
         std::vector<std::wstring> failed;
         std::string stripError;

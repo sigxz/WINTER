@@ -801,10 +801,15 @@ bool ReleaseToken(const std::wstring& mountDir, std::wstring& out) {
 // --------------------------- leftover stripping ---------------------------
 
 // Everything a consumer app leaves behind once its provisioned package is
-// removed: the shell hook, the policy template, the toast artwork and the phone
-// resume plumbing. These are not packages, so DISM never reports them, and an
-// image that looks clean by package count still shows Game Bar, Phone Link and
-// Store entries in the UI.
+// removed: the shell hook, the policy template and the toast artwork. These are
+// not packages, so DISM never reports them, and an image that looks clean by
+// package count still shows Game Bar and Store entries in the UI.
+//
+// The phone resume host is deliberately not on this list. Its files sit inside
+// MicrosoftWindows.Client.CBS, a core system package that stays installed, so
+// deleting them leaves the app registration behind and the shell then fails at
+// logon with "Windows cannot find ... CrossDeviceResume.exe". The feature is
+// switched off by policy and the per-profile switch instead.
 namespace {
 struct Target {
     const wchar_t* path;
@@ -821,16 +826,6 @@ std::vector<Leftover> LeftoverTargets() {
         {L"Windows\\PolicyDefinitions\\en-US\\WindowsStore.adml", false, L"store policy text"},
         {L"Windows\\SystemResources\\Windows.SystemToast.Calling", true,
          L"phone toast artwork"},
-        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResume", true,
-         L"phone resume"},
-        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResume.exe", false,
-         L"phone resume host"},
-        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResumeTaskbarExtensionsUX.dll",
-         false, L"phone resume taskbar"},
-        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResumeView.dll", false,
-         L"phone resume view"},
-        {L"Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\PcToPhoneResumeAppList.json",
-         false, L"phone resume list"},
     };
 
     std::vector<Leftover> out;
@@ -896,6 +891,50 @@ const RegValue kConsumerPolicy[] = {
     {L"DisableSoftLanding", L"REG_DWORD", L"1"},
 };
 
+// OOBE no-network bypass. 24H2 dropped the BypassNRO.cmd script, but the value
+// that script set is still read by OOBE, so it is written directly instead.
+//
+// Machine scope only, and that is not an oversight: OOBE reads these before any
+// account exists, so a per-user hive write would land in a profile that is not
+// loaded yet and could never affect the first boot. Nothing here belongs under
+// a profile.
+const RegValue kOOBEKeys[] = {
+    {L"BypassNRO", L"REG_DWORD", L"1"},
+    {L"HideOnlineAccountScreens", L"REG_DWORD", L"1"},
+    {L"ProtectYourPC", L"REG_DWORD", L"3"},
+};
+
+// Device encryption is not an OOBE setting at all: Windows reads it from the
+// SYSTEM hive while the disk is being prepared, which is why writing it under
+// OOBE had no effect and encryption still started on the first install.
+const RegValue kPreventEncryption[] = {
+    {L"PreventDeviceEncryption", L"REG_DWORD", L"1"},
+};
+
+// A PolicyManager policy is not a value inside its area. Each policy owns a key
+// named after it, and its state is a value literally called `value`, so
+// DisableCrossDeviceResume=1 written on the Connectivity key sets nothing and
+// Windows silently ignores it.
+const RegValue kPolicyValue[] = {
+    {L"value", L"REG_DWORD", L"1"},
+};
+
+// The enforced copy is kept under the profile's SID, and a user-scoped policy is
+// only read from there; the `_ProviderSet` twin is what Windows writes next to
+// a policy it applied itself.
+const RegValue kResumePolicy[] = {
+    {L"DisableCrossDeviceResume", L"REG_DWORD", L"1"},
+    {L"DisableCrossDeviceResume_ProviderSet", L"REG_DWORD", L"1"},
+};
+
+// The per-profile switch behind Settings > Apps > Resume. Written into every
+// profile hive as well as the policy, because the feature still runs on a
+// machine where only the policy landed.
+const RegValue kResumeConfig[] = {
+    {L"IsResumeAllowed", L"REG_DWORD", L"0"},
+    {L"IsOneDriveResumeAllowed", L"REG_DWORD", L"0"},
+};
+
 const RegValue kStorePolicy[] = {
     {L"AutoDownload", L"REG_DWORD", L"2"},
 };
@@ -944,7 +983,87 @@ bool WithHive(const std::wstring& hiveFile, const std::wstring& loadKey,
     return bad == 0;
 }
 
+// The SIDs of the profiles an offline image carries, read from the mounted
+// SOFTWARE hive's ProfileList: the enforced copy of a user-scoped policy is
+// kept under the profile's SID, so there is no other way to name the path.
+std::vector<std::wstring> ProfileSids(const std::wstring& root) {
+    std::vector<std::wstring> out;
+    const proc::Result listed =
+        RunReg({L"query", root + L"\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList"});
+    if (listed.exitCode != 0) return out;
+    for (const std::string& line : Lines(listed.stdoutText)) {
+        const std::wstring wide = text::Trim(text::Widen(line));
+        if (wide.empty()) continue;
+        const size_t slash = wide.rfind(L'\\');
+        const std::wstring leaf = slash == std::wstring::npos ? wide : wide.substr(slash + 1);
+        if (leaf.rfind(L"S-1-", 0) == 0) out.push_back(leaf);
+    }
+    return out;
+}
+
+// A loaded SYSTEM hive has no volatile CurrentControlSet link, so the active set
+// is the number kept under Select\\Current.
+std::wstring CurrentControlSet(const std::wstring& root) {
+    const proc::Result query = RunReg({L"query", root + L"\\Select", L"/v", L"Current"});
+    if (query.exitCode == 0) {
+        const std::wstring wide = text::Widen(query.stdoutText);
+        const size_t hex = wide.find(L"0x");
+        if (hex != std::wstring::npos) {
+            const int set = (int)wcstoul(wide.c_str() + hex, nullptr, 16);
+            if (set > 0) return text::Format(L"ControlSet%03d", set);
+        }
+    }
+    return L"ControlSet001";
+}
+
+// <Name>_<PublisherId> is the shape Windows writes under Deprovisioned; a
+// provisioned package name also carries version, architecture and resource id,
+// which that key drops.
+std::wstring DeprovisionedKeyName(const std::wstring& packageName) {
+    const size_t first = packageName.find(L'_');
+    const size_t last = packageName.rfind(L'_');
+    if (first == std::wstring::npos || last == std::wstring::npos || first >= last) {
+        return packageName;
+    }
+    return packageName.substr(0, first) + L"_" + packageName.substr(last + 1);
+}
+
 }  // namespace
+
+// Removing a provisioned copy from an image that sits offline leaves no record
+// anywhere, and the first boot then fetches the app back from Windows Update as
+// a stub. Windows itself writes one Deprovisioned key per app however it is
+// deprovisioned online, and the key is what stops the return trip.
+bool MarkDeprovisioned(const std::wstring& mountDir, const std::vector<std::wstring>& packageNames,
+                       int& marked) {
+    marked = 0;
+    if (packageNames.empty()) return true;
+    const std::wstring software = mountDir + L"\\Windows\\System32\\config\\SOFTWARE";
+    bool any = false;
+    int written = 0;
+    const bool ok = WithHive(
+        software, L"HKLM\\WINTER_DEPROV_SW", L"deprovisioned apps",
+        [&](const std::wstring& root) {
+            int bad = 0;
+            for (const std::wstring& name : packageNames) {
+                const std::wstring key =
+                    root + L"\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\"
+                           L"Deprovisioned\\" +
+                    DeprovisionedKeyName(name);
+                const proc::Result added = RunReg({L"add", key, L"/f"});
+                if (added.exitCode == 0) {
+                    ++written;
+                } else {
+                    ++bad;
+                    log::Step(L"debloat: deprovisioned record", added.exitCode, name);
+                }
+            }
+            return bad;
+        },
+        any);
+    marked = written;
+    return ok;
+}
 
 bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& applied,
                      std::vector<std::wstring>& failed) {
@@ -957,6 +1076,7 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
     const std::wstring machineKey = L"Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
     const std::wstring userKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
     const std::wstring software = mountDir + L"\\Windows\\System32\\config\\SOFTWARE";
+    const std::wstring system = mountDir + L"\\Windows\\System32\\config\\SYSTEM";
 
     bool any = false;
     const bool machine =
@@ -972,11 +1092,68 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                 bad += WriteValues(root, L"Policies\\Microsoft\\WindowsStore", kStorePolicy,
                                    sizeof(kStorePolicy) / sizeof(kStorePolicy[0]),
                                    L"store auto install");
+                bad += WriteValues(root, L"Microsoft\\Windows\\CurrentVersion\\OOBE",
+                                   kOOBEKeys,
+                                   sizeof(kOOBEKeys) / sizeof(kOOBEKeys[0]),
+                                   L"OOBE bypass");
+                // The policy key is named after the policy, and the policy state
+                // is the `value` inside it. Writing it one level higher, on
+                // Connectivity itself, creates a value Windows never reads.
+                bad += WriteValues(root,
+                                   L"Microsoft\\PolicyManager\\default\\Connectivity\\"
+                                   L"DisableCrossDeviceResume",
+                                   kPolicyValue, sizeof(kPolicyValue) / sizeof(kPolicyValue[0]),
+                                   L"CrossDeviceResume policy");
+                // The enforced copy is kept under the profile's SID, so it has to
+                // be repeated for every profile the image carries. `default`
+                // alone only carries the schema, and a machine that sets one and
+                // not the other still runs the feature.
+                for (const std::wstring& sid : ProfileSids(root)) {
+                    bad += WriteValues(root,
+                                       L"Microsoft\\PolicyManager\\current\\" + sid +
+                                           L"\\Connectivity",
+                                       kResumePolicy,
+                                       sizeof(kResumePolicy) / sizeof(kResumePolicy[0]),
+                                       L"CrossDeviceResume policy");
+                }
                 return bad;
             },
             any);
     (machine ? applied : failed).push_back(L"app install switches");
     log::Step(L"debloat: staging machine hive", machine ? 0 : 1, machineKey);
+
+    // Device encryption is not read from OOBE at all: Setup reads the flag from
+    // the SYSTEM hive while the disk is being prepared, which is why writing it
+    // under OOBE had no effect and encryption still started on the first boot.
+    bool systemChanged = false;
+    const bool systemOk = WithHive(
+        system, L"HKLM\\WINTER_STAGING_SY", L"device encryption",
+        [&](const std::wstring& root) {
+            return WriteValues(root, CurrentControlSet(root) + L"\\Control\\BitLocker",
+                               kPreventEncryption,
+                               sizeof(kPreventEncryption) / sizeof(kPreventEncryption[0]),
+                               L"device encryption");
+        },
+        systemChanged);
+    (systemOk ? applied : failed).push_back(L"device encryption switch");
+    log::Step(L"debloat: staging system hive", systemOk ? 0 : 1, system);
+
+    // 26H2 builds have started dropping the oobe\\BypassNRO script while OOBE
+    // still honours the value it sets. Put the same two lines back when the
+    // image lacks the file, so Shift+F10 still has the command to type.
+    const std::wstring oobeScript = mountDir + L"\\Windows\\System32\\oobe\\BypassNRO.cmd";
+    if (!fs::FileExists(oobeScript)) {
+        const std::string body =
+            "@echo off\r\n"
+            "reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO "
+            "/t REG_DWORD /d 1 /f\r\n"
+            "shutdown /r /t 0\r\n";
+        if (fs::WriteAtomic(oobeScript, body)) {
+            applied.push_back(L"OOBE offline script");
+        } else {
+            failed.push_back(L"OOBE offline script");
+        }
+    }
 
     // Every profile the image carries, not just one: a multi-user image keeps a
     // separate hive per account, and a single missed one keeps staging apps.
@@ -990,8 +1167,17 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
         const bool ok = WithHive(
             hive, L"HKLM\\WINTER_STAGING_USER", label.c_str(),
             [&](const std::wstring& root) {
-                return WriteValues(root, userKey, kConsumer,
-                                   sizeof(kConsumer) / sizeof(kConsumer[0]), L"app install");
+                int bad = WriteValues(root, userKey, kConsumer,
+                                      sizeof(kConsumer) / sizeof(kConsumer[0]), L"app install");
+                // The resume switch is the one per-profile value: Settings writes
+                // it into the profile's own hive and the shell reads it there.
+                // OOBE and the machine policy have no business in a profile.
+                bad += WriteValues(root,
+                                   L"Software\\Microsoft\\Windows\\CurrentVersion\\"
+                                   L"CrossDeviceResume\\Configuration",
+                                   kResumeConfig, sizeof(kResumeConfig) / sizeof(kResumeConfig[0]),
+                                   L"cross-device resume");
+                return bad;
             },
             changed);
         (ok ? applied : failed).push_back(label);

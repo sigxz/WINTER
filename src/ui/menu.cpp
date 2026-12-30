@@ -79,8 +79,6 @@ struct Session {
     std::vector<std::wstring> debStuck;        // leftovers that would not go
     std::vector<std::wstring> debStaging;      // staging switches written
     std::vector<std::wstring> debStagingStuck; // staging switches that would not write
-    bool debOneDrive = false;                  // the plan asked for OneDrive, so its
-                                               // installer binaries go on the save
 
     // Build ISO screen state. The source media is whatever ISO the mount came
     // from when that is still known, so the common flow never asks for a path.
@@ -393,13 +391,13 @@ bool SaveMount(Session& s, std::string& error) {
         std::vector<std::wstring> paths;
         std::vector<std::wstring> labels;
         std::vector<debloat::Leftover> wanted = debloat::LeftoverTargets();
-        if (s.debOneDrive) {
-            // OneDrive keeps its installer in the system folders, and only the
-            // image file can drop it. Its appx alone does not stop OOBE from
-            // running that copy on the first sign in.
-            const std::vector<debloat::Leftover> extra = debloat::OneDriveTargets();
-            wanted.insert(wanted.end(), extra.begin(), extra.end());
-        }
+        // OneDrive's installer is stripped whatever the plan said, and that is
+        // deliberate: it lives in the system folders rather than in a package,
+        // so OOBE runs it on the first sign in and OneDrive appears even though
+        // every provisioned appx was removed. A tier cannot see it, and a user
+        // asking for less bloat should not have to ask for this one twice.
+        const std::vector<debloat::Leftover> extra = debloat::OneDriveTargets();
+        wanted.insert(wanted.end(), extra.begin(), extra.end());
         for (const debloat::Leftover& target : wanted) {
             paths.push_back(target.path);
             labels.push_back(target.label);
@@ -1199,6 +1197,13 @@ bool StageUsbTree(Session& s, std::string& error) {
     // that is about to be written costs a few seconds and closes that gap.
     std::vector<std::wstring> paths;
     for (const debloat::Leftover& leftover : debloat::LeftoverTargets()) {
+        paths.push_back(leftover.path);
+    }
+    // The OneDrive installer has to be cleared here too. This export re-packs
+    // every index, so a strip that only ran in the save can be undone by the
+    // image this very step produces; a stick is the one artifact nobody can
+    // repair afterwards.
+    for (const debloat::Leftover& leftover : debloat::OneDriveTargets()) {
         paths.push_back(leftover.path);
     }
     std::vector<std::wstring> removed;
@@ -2660,14 +2665,8 @@ int Run() {
                 // with nothing said about the items after it.
                 const size_t total = session.debPlan.size();
                 std::vector<std::wstring> failed;
+                std::vector<std::wstring> removedApps;  // provisioned names that actually went
 
-                // OneDrive's installer binaries cannot leave a live mount, so
-                // the save has to know they were asked for. Recorded before the
-                // run so a failed appx removal does not silently skip the strip.
-                session.debOneDrive = false;
-                for (const debloat::Item& queued : session.debPlan) {
-                    if (queued.oneDrive) session.debOneDrive = true;
-                }
                 for (session.debIndex = 0; session.debIndex < total; ++session.debIndex) {
                     const debloat::Item& item = session.debPlan[session.debIndex];
                     ProgressCount((long long)session.debIndex, (long long)total, item.label);
@@ -2676,6 +2675,21 @@ int Run() {
                         if (session.debFailed.empty()) session.debError = text::Widen(error);
                         session.debFailed = item.label;
                         failed.push_back(item.label);
+                    } else if (session.debCat == debloat::Category::Apps && !item.id.empty()) {
+                        removedApps.push_back(item.id);
+                    }
+                }
+
+                // Removing the provisioned copy is not enough by itself: an
+                // image edited offline keeps no record of the removal, and the
+                // first boot then fetches the app back from Windows Update as a
+                // stub. One Deprovisioned key per app is what stops that.
+                if (!removedApps.empty()) {
+                    int marked = 0;
+                    if (!debloat::MarkDeprovisioned(session.mountedEntry.mountDir, removedApps, marked)) {
+                        Warn(text::Format(L"%d apps could not be marked deprovisioned.",
+                                          (int)(removedApps.size() - (size_t)marked)));
+                        Blank();
                     }
                 }
 

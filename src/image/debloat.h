@@ -57,10 +57,12 @@ bool ParseSelection(const std::wstring& raw, size_t count, std::vector<size_t>& 
 bool Apply(Category category, const std::wstring& mountDir, const Item& item, std::string& error);
 
 // One leftover a consumer app leaves behind: the shell hook, the policy
-// template, the toast artwork and the phone resume plumbing all outlive their
-// package, and DISM never reports them. Kept as image-relative paths because
-// they are removed from the image file, never from a live mount: DISM holds
-// those files open and refuses the delete with access denied.
+// template and the toast artwork all outlive their package, and DISM never
+// reports them. Kept as image-relative paths because they are removed from the
+// image file, never from a live mount: DISM holds those files open and refuses
+// the delete with access denied. Never a file that belongs to a package the
+// image keeps: the registration would stay and the shell would report the
+// missing executable at every logon.
 struct Leftover {
     std::wstring path;   // image-relative, as in Windows\SystemApps\...
     std::wstring label;  // what the screen calls it
@@ -69,9 +71,10 @@ struct Leftover {
 std::vector<Leftover> LeftoverTargets();
 
 // The OneDrive installer Windows copies into the system folders on the first
-// sign in. Kept apart from the leftovers above because it is only cleared when
-// OneDrive itself is in the plan, and because it is the one entry that is not
-// a package at all on some images.
+// sign in. Kept apart from the leftovers above because it is the one entry that
+// is not a package at all on some images. Cleared unconditionally on every save,
+// stick export and ISO build: a tier cannot see it, and leaving it means OOBE
+// runs it on the first sign in and OneDrive comes back on a debloated image.
 std::vector<Leftover> OneDriveTargets();
 
 inline constexpr const wchar_t* kStripLabel = L"app leftovers";
@@ -86,6 +89,14 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                      std::vector<std::wstring>& failed);
 
 inline constexpr const wchar_t* kStagingLabel = L"app staging";
+
+// Writes the Deprovisioned record for each app package removed from the
+// mounted image. Without it an image edited offline leaves nothing behind, and
+// the first boot pulls the app back from Windows Update as a stub. `packageNames`
+// are the full provisioned names DISM reported; `marked` counts the keys that
+// landed.
+bool MarkDeprovisioned(const std::wstring& mountDir, const std::vector<std::wstring>& packageNames,
+                       int& marked);
 
 // Detaches any hive this program may have left attached to the image. A left
 // behind hive holds the mounted SOFTWARE file open, and every DISM command on
