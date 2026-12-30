@@ -24,7 +24,7 @@
 namespace winter::ui {
 namespace {
 
-const wchar_t* kVersion = L"1.1";
+const wchar_t* kVersion = L"1.2";
 
 // The build step lists only the newest few, because a single release/arch pair
 // can hold over 250 builds. Anything older is reached by typing its number.

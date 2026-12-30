@@ -5,7 +5,7 @@
 <p align="center">
 <strong>Windows Image Debloater</strong><br>
 Download, Debloat, Deploy<br>
-Version 1.1
+Version 1.2
 </p>
 
 A single self-contained Windows executable. No installer, no .NET, no runtime to
