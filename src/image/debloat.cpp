@@ -121,6 +121,7 @@ const char* const kSafeBloatApps[] = {
     "microsoft.windowscamera",
     "microsoft.windowscommunicationsapps",
     "microsoft.microsoftofficehub",
+    "microsoft.outlookforwindows",
     "microsoft.skypeapp",
     "microsoft.yourphone",
     "microsoft.microsoftpeople",
@@ -946,6 +947,33 @@ const RegValue kStorePolicy[] = {
     {L"AutoDownload", L"REG_DWORD", L"2"},
 };
 
+// Windows Update's OOBE expedited app updaters. Setup runs these before the
+// first sign-in and before the consumer-feature switches are honoured, and they
+// fetch apps straight from Windows Update even when the image does not carry
+// them. New Outlook and Dev Home arrive this way on a freshly installed 24H2
+// machine, so the two updater entries are removed from the image.
+const wchar_t* const kOobeUpdaters[] = {
+    L"Microsoft\\WindowsUpdate\\Orchestrator\\UScheduler_Oobe\\OutlookUpdate",
+    L"Microsoft\\WindowsUpdate\\Orchestrator\\UScheduler_Oobe\\DevHomeUpdate",
+    L"Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Orchestrator\\UScheduler\\OutlookUpdate",
+    L"Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Orchestrator\\UScheduler\\DevHomeUpdate",
+};
+
+// Deletes one updater entry if the image carries it. A missing entry is fine:
+// older builds do not ship every updater, and the CurrentVersion copy only
+// exists on an image that has already booted once.
+bool RemoveOobeUpdater(const std::wstring& root, const std::wstring& subKey) {
+    const std::wstring key = root + L"\\" + subKey;
+    if (RunReg({L"query", key}).exitCode != 0) return true;
+    const proc::Result removed = RunReg({L"delete", key, L"/f"});
+    if (removed.exitCode != 0) {
+        log::Step(L"debloat: OOBE app updater", removed.exitCode, key);
+        return false;
+    }
+    log::Step(L"debloat: OOBE app updater removed", 0, subKey);
+    return true;
+}
+
 // Writes one group of values under an already-collected hive key.
 // Returns the count that did not land.
 int WriteValues(const std::wstring& keyRoot, const std::wstring& subKey,
@@ -1124,6 +1152,12 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                                        kResumePolicy,
                                        sizeof(kResumePolicy) / sizeof(kResumePolicy[0]),
                                        L"CrossDeviceResume policy");
+                }
+                // The switches above cannot stop an app Windows Update installs
+                // during OOBE itself. Drop the Outlook and Dev Home updater
+                // entries so Setup has nothing to fetch for them.
+                for (const wchar_t* updater : kOobeUpdaters) {
+                    if (!RemoveOobeUpdater(root, updater)) ++bad;
                 }
                 return bad;
             },

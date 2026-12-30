@@ -60,6 +60,11 @@ Works on the image you already mounted, never a hidden second one.
 Every item gets its own log line with an exit code. A package the image does not
 carry (`0x800f0805`) is reported and skipped, not fatal to the run.
 
+A debloated image also stops apps from installing themselves after Setup: the
+consumer app-staging switches are written into the machine and every profile
+hive, removed packages get their `Deprovisioned` record, and the OOBE updater
+entries that fetch new Outlook and Dev Home are deleted from the image.
+
 ## Write USB
 
 Two explicit choices, both FAT32: `1 UEFI` (GPT) and `2 MBR/BIOS`. The boot tree

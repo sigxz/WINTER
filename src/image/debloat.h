@@ -83,8 +83,11 @@ inline constexpr const wchar_t* kStripLabel = L"app leftovers";
 // carries none of the consumer appx packages: Windows stages them after
 // install, from first logon and from the Content Delivery Manager, on both the
 // machine hive and every new profile. Removing packages therefore cannot stop
-// it, while these values do. Written into the mounted image so the stick
-// carries them before Setup ever runs.
+// it, while these values do. The OOBE expedited app updaters for new Outlook
+// and Dev Home are removed from the same hive for the same reason: Setup runs
+// them before any of these switches are read and fetches both apps from
+// Windows Update. Written into the mounted image so the stick carries them
+// before Setup ever runs.
 bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& applied,
                      std::vector<std::wstring>& failed);
 
