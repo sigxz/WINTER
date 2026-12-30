@@ -253,6 +253,14 @@ const char* const kCorePackages[] = {
     "microsoft-windows-default-apps",
     "microsoft-windows-securestartup",
     "microsoft-windows-bitlocker",
+    // Network drivers travel as Features on Demand packages. Removing them
+    // leaves the image with no Wi-Fi or Ethernet at OOBE, so no tier touches
+    // them: the OOBE bypass does not require cutting the network.
+    "microsoft-windows-wifi-client",
+    "microsoft-windows-ethernet-client",
+    "microsoft-windows-wwan",
+    "microsoft-windows-wlan",
+    "microsoft-windows-wireless",
 };
 
 // Security and servicing: tier 2 keeps these, tier 1 keeps them too because
