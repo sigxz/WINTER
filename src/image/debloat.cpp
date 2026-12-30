@@ -870,8 +870,6 @@ const RegValue kConsumer[] = {
     {L"SilentInstalledAppsEnabled", L"REG_DWORD", L"0"},
     {L"PreInstalledAppsEnabled", L"REG_DWORD", L"0"},
     {L"OemPreInstalledAppsEnabled", L"REG_DWORD", L"0"},
-    {L"ContentDeliveryAllowed", L"REG_DWORD", L"0"},
-    {L"SubscribedContent-338387Enabled", L"REG_DWORD", L"0"},
     {L"SubscribedContent-338388Enabled", L"REG_DWORD", L"0"},
     {L"SubscribedContent-338389Enabled", L"REG_DWORD", L"0"},
     {L"SubscribedContent-338393Enabled", L"REG_DWORD", L"0"},
@@ -879,9 +877,18 @@ const RegValue kConsumer[] = {
     {L"SubscribedContent-353696Enabled", L"REG_DWORD", L"0"},
     {L"SubscribedContent-310093Enabled", L"REG_DWORD", L"0"},
     {L"SoftLandingEnabled", L"REG_DWORD", L"0"},
-    {L"RotatingLockScreenEnabled", L"REG_DWORD", L"0"},
-    {L"RotatingLockScreenOverlayEnabled", L"REG_DWORD", L"0"},
     {L"SystemPaneSuggestionsEnabled", L"REG_DWORD", L"0"},
+};
+
+// Windows Spotlight shares this store with the app staging switches, and these
+// four values are the ones it reads. Zeroing them along with the rest took the
+// "Windows spotlight" choice out of Settings and left a plain picture on the
+// lock screen and the desktop, so they are kept on while the switches stay off.
+const RegValue kSpotlight[] = {
+    {L"ContentDeliveryAllowed", L"REG_DWORD", L"1"},
+    {L"RotatingLockScreenEnabled", L"REG_DWORD", L"1"},
+    {L"RotatingLockScreenOverlayEnabled", L"REG_DWORD", L"1"},
+    {L"SubscribedContent-338387Enabled", L"REG_DWORD", L"1"},
 };
 
 const RegValue kConsumerPolicy[] = {
@@ -1085,6 +1092,8 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
             [&](const std::wstring& root) {
                 int bad = WriteValues(root, machineKey, kConsumer,
                                       sizeof(kConsumer) / sizeof(kConsumer[0]), L"app install");
+                bad += WriteValues(root, machineKey, kSpotlight,
+                                   sizeof(kSpotlight) / sizeof(kSpotlight[0]), L"spotlight");
                 bad += WriteValues(root, L"Policies\\Microsoft\\Windows\\CloudContent",
                                    kConsumerPolicy,
                                    sizeof(kConsumerPolicy) / sizeof(kConsumerPolicy[0]),
@@ -1169,6 +1178,8 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
             [&](const std::wstring& root) {
                 int bad = WriteValues(root, userKey, kConsumer,
                                       sizeof(kConsumer) / sizeof(kConsumer[0]), L"app install");
+                bad += WriteValues(root, userKey, kSpotlight,
+                                   sizeof(kSpotlight) / sizeof(kSpotlight[0]), L"spotlight");
                 // The resume switch is the one per-profile value: Settings writes
                 // it into the profile's own hive and the shell reads it there.
                 // OOBE and the machine policy have no business in a profile.
