@@ -1,6 +1,7 @@
 #include "image/debloat.h"
 
 #include <windows.h>
+#include <aclapi.h>
 
 #include <algorithm>
 #include <map>
@@ -254,14 +255,6 @@ const char* const kCorePackages[] = {
     "microsoft-windows-default-apps",
     "microsoft-windows-securestartup",
     "microsoft-windows-bitlocker",
-    // Network drivers travel as Features on Demand packages. Removing them
-    // leaves the image with no Wi-Fi or Ethernet at OOBE, so no tier touches
-    // them: the OOBE bypass does not require cutting the network.
-    "microsoft-windows-wifi-client",
-    "microsoft-windows-ethernet-client",
-    "microsoft-windows-wwan",
-    "microsoft-windows-wlan",
-    "microsoft-windows-wireless",
 };
 
 // Security and servicing: tier 2 keeps these, tier 1 keeps them too because
@@ -1006,6 +999,34 @@ const RegValue kResumeConfig[] = {
     {L"IsOneDriveResumeAllowed", L"REG_DWORD", L"0"},
 };
 
+// Xbox mode is the full-screen gaming shell, not the Xbox app. The policy is
+// the machine-scoped switch; the PolicyManager copy carries the enforced value
+// so Settings does not bring the experience back.
+const RegValue kXboxModePolicy[] = {
+    {L"DisableGamingFullScreenExperience", L"REG_DWORD", L"1"},
+};
+
+// Game DVR is the capture half of Game Bar. The Group Policy disables it for
+// every account; the per-profile values below stop the shell from re-enabling
+// it and turn off Game Mode at the same time.
+const RegValue kGameDvrPolicy[] = {
+    {L"AllowGameDVR", L"REG_DWORD", L"0"},
+};
+
+const RegValue kGameDvrConfig[] = {
+    {L"GameDVR_Enabled", L"REG_DWORD", L"0"},
+};
+
+const RegValue kGameDvrUser[] = {
+    {L"AppCaptureEnabled", L"REG_DWORD", L"0"},
+};
+
+const RegValue kGameBarUser[] = {
+    {L"UseNexusForGameBarEnabled", L"REG_DWORD", L"0"},
+    {L"AllowAutoGameMode", L"REG_DWORD", L"0"},
+    {L"AutoGameModeEnabled", L"REG_DWORD", L"0"},
+};
+
 const RegValue kStorePolicy[] = {
     {L"AutoDownload", L"REG_DWORD", L"2"},
 };
@@ -1144,6 +1165,242 @@ std::wstring DeprovisionedKeyName(const std::wstring& packageName) {
     return packageName.substr(0, first) + L"_" + packageName.substr(last + 1);
 }
 
+// ----------------------- inbox Start menu entries -----------------------
+
+// Get Started and Windows Backup are not provisioned appx packages of their
+// own: they are Application entries inside MicrosoftWindows.Client.CBS, a core
+// system package that cannot be removed. An offline image has no
+// StateRepository database yet, so the manifest is what Setup reads when it
+// builds the Start menu. Marking just those two entries AppListEntry="none"
+// hides them while the package and every other Client.CBS host keep working.
+const char* const kClientCbsStartIds[] = {
+    "WebExperienceHost",
+    "WindowsBackup",
+};
+
+// Writes a file that is owned by TrustedInstaller or SYSTEM. The image's
+// packaged files grant Administrators read/execute only, so the write needs a
+// temporary ownership and DACL change; the original security descriptor is put
+// back afterwards, leaving the mounted tree as close to stock as possible.
+bool WriteInPlace(const std::wstring& path, const std::string& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    const char* p = data.data();
+    size_t left = data.size();
+    bool ok = true;
+    while (left > 0) {
+        const DWORD chunk = (DWORD)std::min<size_t>(left, 1u << 20);
+        DWORD written = 0;
+        if (!WriteFile(h, p, chunk, &written, nullptr) || written == 0) {
+            ok = false;
+            break;
+        }
+        p += written;
+        left -= written;
+    }
+    if (ok && !SetEndOfFile(h)) ok = false;
+    if (ok) FlushFileBuffers(h);
+    CloseHandle(h);
+    return ok;
+}
+
+bool EnablePrivilege(const wchar_t* name) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        return false;
+    }
+    LUID luid = {};
+    if (!LookupPrivilegeValueW(nullptr, name, &luid)) {
+        CloseHandle(token);
+        return false;
+    }
+    TOKEN_PRIVILEGES tp = {};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Luid = luid;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    const BOOL adjusted = AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    const DWORD error = GetLastError();
+    CloseHandle(token);
+    return adjusted && error == ERROR_SUCCESS;
+}
+
+struct SavedSecurity {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    ~SavedSecurity() {
+        if (descriptor) LocalFree(descriptor);
+    }
+};
+
+// Takes temporary ownership of one file and gives Administrators full access.
+// The original owner and DACL are kept in `saved` so RestoreSecurity can put
+// them back after the write.
+bool TakeFileAccess(const std::wstring& path, SavedSecurity& saved) {
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+                              OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner,
+                              nullptr, &dacl, nullptr, &saved.descriptor) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    (void)EnablePrivilege(SE_TAKE_OWNERSHIP_NAME);
+    (void)EnablePrivilege(SE_RESTORE_NAME);
+
+    SID_IDENTIFIER_AUTHORITY authority = SECURITY_NT_AUTHORITY;
+    PSID admins = nullptr;
+    if (!AllocateAndInitializeSid(&authority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                  DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &admins)) {
+        return false;
+    }
+
+    bool ok = false;
+    if (SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+                              OWNER_SECURITY_INFORMATION, admins, nullptr, nullptr,
+                              nullptr) == ERROR_SUCCESS) {
+        const DWORD sidSize = GetLengthSid(admins);
+        const DWORD aclSize = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + sidSize;
+        std::vector<unsigned char> aclBuffer(aclSize);
+        PACL acl = reinterpret_cast<PACL>(aclBuffer.data());
+        if (InitializeAcl(acl, aclSize, ACL_REVISION) &&
+            AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, admins) &&
+            SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+                                  DACL_SECURITY_INFORMATION, nullptr, nullptr, acl,
+                                  nullptr) == ERROR_SUCCESS) {
+            ok = true;
+        }
+    }
+    FreeSid(admins);
+    if (!ok) {
+        (void)SetFileSecurityW(path.c_str(),
+                               OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                               saved.descriptor);
+        LocalFree(saved.descriptor);
+        saved.descriptor = nullptr;
+    }
+    return ok;
+}
+
+bool RestoreSecurity(const std::wstring& path, SavedSecurity& saved) {
+    if (!saved.descriptor) return true;
+    return SetFileSecurityW(path.c_str(),
+                            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                            saved.descriptor) != 0;
+}
+
+bool WriteProtectedFile(const std::wstring& path, const std::string& data) {
+    if (WriteInPlace(path, data)) return true;
+    SavedSecurity saved;
+    if (!TakeFileAccess(path, saved)) return false;
+    const bool wrote = WriteInPlace(path, data);
+    const bool restored = RestoreSecurity(path, saved);
+    return wrote && restored;
+}
+
+// Returns true when at least one target Application element changed. `found`
+// counts the target elements present, patched or already carrying the value.
+bool PatchManifestEntries(std::string& xml, size_t& found) {
+    found = 0;
+    bool changed = false;
+    size_t pos = 0;
+    while (pos < xml.size()) {
+        const size_t start = xml.find("<Application ", pos);
+        if (start == std::string::npos) break;
+        const size_t end = xml.find('>', start);
+        if (end == std::string::npos) break;
+
+        const std::string tag = xml.substr(start, end - start + 1);
+        bool target = false;
+        for (const char* id : kClientCbsStartIds) {
+            const std::string needle = std::string(" Id=\"") + id + "\"";
+            if (tag.find(needle) != std::string::npos) {
+                target = true;
+                break;
+            }
+        }
+        if (!target) {
+            pos = end + 1;
+            continue;
+        }
+
+        ++found;
+        static const std::string kNone = "AppListEntry=\"none\"";
+        const size_t attr = tag.find("AppListEntry=");
+        if (attr != std::string::npos) {
+            const size_t q1 = tag.find('"', attr);
+            const size_t q2 = q1 == std::string::npos ? std::string::npos : tag.find('"', q1 + 1);
+            if (q1 != std::string::npos && q2 != std::string::npos) {
+                if (tag.substr(attr, q2 - attr + 1) != kNone) {
+                    xml.replace(start + attr, q2 - attr + 1, kNone);
+                    changed = true;
+                }
+                const size_t tagEnd = xml.find('>', start + attr);
+                pos = tagEnd == std::string::npos ? xml.size() : tagEnd + 1;
+                continue;
+            }
+        } else {
+            // Keep the attribute inside the opening tag, before '/>' or '>'.
+            size_t insertAt = end;
+            if (insertAt > start && xml[insertAt - 1] == '/') --insertAt;
+            xml.insert(insertAt, " " + kNone);
+            changed = true;
+            pos = insertAt + kNone.size() + 2;
+            continue;
+        }
+        pos = end + 1;
+    }
+    return changed;
+}
+
+// Patches the Client.CBS manifest (and AppRepository XML copies when an image
+// carries them) so the two inbox hosts never get a Start menu entry. `present`
+// reports whether the Client.CBS package is in the image at all.
+bool PatchClientCbsStartEntries(const std::wstring& mountDir, bool& present) {
+    present = false;
+    const std::wstring systemApps = mountDir + L"\\Windows\\SystemApps";
+    std::wstring packageDir;
+    for (const std::wstring& name : fs::ListDirs(systemApps)) {
+        if (Lower(text::Narrow(name)).rfind("microsoftwindows.client.cbs_", 0) != 0) continue;
+        const std::wstring dir = systemApps + L"\\" + name;
+        if (fs::FileExists(dir + L"\\AppxManifest.xml")) {
+            packageDir = dir;
+            break;
+        }
+    }
+    if (packageDir.empty()) return true;
+    present = true;
+
+    bool ok = true;
+    auto patchXml = [&](const std::wstring& file) {
+        std::string xml;
+        if (!fs::ReadAll(file, xml)) {
+            log::Step(L"debloat: Start menu entries", 1, file);
+            ok = false;
+            return;
+        }
+        size_t found = 0;
+        const bool changed = PatchManifestEntries(xml, found);
+        if (changed && !WriteProtectedFile(file, xml)) {
+            log::Step(L"debloat: Start menu entries", 1, file);
+            ok = false;
+        }
+    };
+
+    patchXml(packageDir + L"\\AppxManifest.xml");
+
+    const std::wstring repository =
+        mountDir + L"\\ProgramData\\Microsoft\\Windows\\AppRepository";
+    for (const std::wstring& name : fs::ListFiles(repository)) {
+        const std::string lower = Lower(text::Narrow(name));
+        if (lower.rfind("microsoftwindows.client.cbs_", 0) == 0 && lower.size() > 4 &&
+            lower.compare(lower.size() - 4, 4, ".xml") == 0) {
+            patchXml(repository + L"\\" + name);
+        }
+    }
+    return ok;
+}
+
 }  // namespace
 
 // Removing a provisioned copy from an image that sits offline leaves no record
@@ -1228,6 +1485,36 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                                    kOOBEKeys,
                                    sizeof(kOOBEKeys) / sizeof(kOOBEKeys[0]),
                                    L"OOBE bypass");
+                // Gaming shell, Game Bar capture and Game Mode. The policy keys
+                // are the machine-scoped switches; PolicyManager carries the
+                // enforced copies so Settings does not turn them back on.
+                bad += WriteValues(root, L"Policies\\Microsoft\\Games", kXboxModePolicy,
+                                   sizeof(kXboxModePolicy) / sizeof(kXboxModePolicy[0]),
+                                   L"Xbox mode");
+                bad += WriteValues(root, L"Policies\\Microsoft\\Windows\\GameDVR",
+                                   kGameDvrPolicy,
+                                   sizeof(kGameDvrPolicy) / sizeof(kGameDvrPolicy[0]),
+                                   L"Game DVR");
+                bad += WriteValues(root,
+                                   L"Microsoft\\PolicyManager\\default\\Games\\"
+                                   L"DisableGamingFullScreenExperience",
+                                   kPolicyValue, sizeof(kPolicyValue) / sizeof(kPolicyValue[0]),
+                                   L"Xbox mode");
+                bad += WriteValues(root,
+                                   L"Microsoft\\PolicyManager\\current\\device\\Games",
+                                   kXboxModePolicy,
+                                   sizeof(kXboxModePolicy) / sizeof(kXboxModePolicy[0]),
+                                   L"Xbox mode");
+                bad += WriteValues(root,
+                                   L"Microsoft\\PolicyManager\\default\\ApplicationManagement\\"
+                                   L"AllowGameDVR",
+                                   kPolicyZero, sizeof(kPolicyZero) / sizeof(kPolicyZero[0]),
+                                   L"Game DVR");
+                bad += WriteValues(root,
+                                   L"Microsoft\\PolicyManager\\current\\device\\ApplicationManagement",
+                                   kGameDvrPolicy,
+                                   sizeof(kGameDvrPolicy) / sizeof(kGameDvrPolicy[0]),
+                                   L"Game DVR");
                 // The policy key is named after the policy, and the policy state
                 // is the `value` inside it. Writing it one level higher, on
                 // Connectivity itself, creates a value Windows never reads.
@@ -1317,11 +1604,35 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                                    L"CrossDeviceResume\\Configuration",
                                    kResumeConfig, sizeof(kResumeConfig) / sizeof(kResumeConfig[0]),
                                    L"cross-device resume");
+                // Game Bar capture and Game Mode are per-profile settings; the
+                // machine policy alone leaves the Game Bar switch on for a
+                // profile that already has it enabled.
+                bad += WriteValues(root, L"System\\GameConfigStore", kGameDvrConfig,
+                                   sizeof(kGameDvrConfig) / sizeof(kGameDvrConfig[0]),
+                                   L"Game DVR");
+                bad += WriteValues(root,
+                                   L"Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+                                   kGameDvrUser, sizeof(kGameDvrUser) / sizeof(kGameDvrUser[0]),
+                                   L"Game DVR");
+                bad += WriteValues(root, L"Software\\Microsoft\\GameBar", kGameBarUser,
+                                   sizeof(kGameBarUser) / sizeof(kGameBarUser[0]),
+                                   L"Game Bar");
                 return bad;
             },
             changed);
         (ok ? applied : failed).push_back(label);
         log::Step(std::wstring(L"debloat: staging ") + label, ok ? 0 : 1, hive);
+    }
+
+    // The offline image has no StateRepository database yet, so Setup builds
+    // the Start menu from the package manifests. Mark the two Client.CBS hosts
+    // hidden there and the first boot registers them with AppListEntry=1.
+    bool cbsPresent = false;
+    const bool cbsOk = PatchClientCbsStartEntries(mountDir, cbsPresent);
+    if (cbsPresent) {
+        (cbsOk ? applied : failed).push_back(L"Start menu entries");
+        log::Step(L"debloat: Start menu entries", cbsOk ? 0 : 1,
+                  L"Get Started and Windows Backup");
     }
 
     (void)any;

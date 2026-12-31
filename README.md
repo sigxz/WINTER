@@ -4,7 +4,7 @@
     <td>
       <strong>Windows Image Debloater</strong><br>
       Download, Debloat, Deploy<br>
-      Version 1.2
+      Version 1.3
     </td>
   </tr>
 </table>
@@ -68,11 +68,14 @@ hive, removed packages get their `Deprovisioned` record, and the OOBE updater
 entries that fetch new Outlook, Dev Home and Mobile devices are deleted from the
 image. The inbox accessibility tools (Live Captions, Magnifier, Narrator and
 Voice Access) are stripped from the image, Get Started and desktop stickers are
-turned off by policy, and Family Safety and Mobile devices are in the safe-bloat
-list. Windows Spotlight stays available in Personalization: the policies that
-hid it are no longer written and are removed from images that carry them.
-The Wi-Fi and Ethernet driver packages are kept as core, so OOBE can stay online
-while still offering the offline account bypass.
+turned off, and Family Safety and Mobile devices are in the safe-bloat list.
+Get Started and Windows Backup are hidden from the Start menu through their
+Client.CBS manifest entries instead of removing the core package, and Xbox mode,
+Game Bar and Game Mode are disabled by policy and per-profile registry values.
+Windows Spotlight stays available in Personalization: the policies that hid it
+are no longer written and are removed from images that carry them. The Wi-Fi,
+Ethernet and wireless packages are ordinary debloat items, so a user can remove
+them at any tier that reaches them.
 
 ## Write USB
 
