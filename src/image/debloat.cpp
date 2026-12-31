@@ -163,7 +163,6 @@ const char* const kCoreApps[] = {
     "microsoft.windowsexplorer",
     "microsoft.windows.immersivecontrolpanel",
     "microsoft.accountscontrol",
-    "microsoft.aad.brokerplugin",
     "microsoft.creddialoghost",
     "microsoft.windows.cbspackage",
     "microsoft.windows.client",
@@ -179,7 +178,6 @@ const char* const kRuntimeApps[] = {
     "microsoft.services.store",
     "microsoft.windowsappruntime",
     "microsoft.directx",
-    "microsoft.hedghehog",
     "microsoft.services",
     "microsoft.windows.ui",
 };
@@ -248,13 +246,10 @@ const char* const kCorePackages[] = {
     "microsoft-windows-setup",
     "microsoft-windows-winpe",
     "microsoft-windows-bootenvironment",
-    "microsoft-windows-embedded-experience",
-    "microsoft-windows-languag",
     "microsoft-windows-international",
     "microsoft-windows-fonts",
     "microsoft-windows-default-apps",
     "microsoft-windows-securestartup",
-    "microsoft-windows-bitlocker",
 };
 
 // Security and servicing: tier 2 keeps these, tier 1 keeps them too because
@@ -316,19 +311,12 @@ const char* const kSafeBloatFeatures[] = {
 
 // Features that break login, networking or servicing if removed.
 const char* const kCoreFeatures[] = {
-    "netfx3",
     "netfx4",
     "netfx-4",
-    "mediaplayback",
-    "directplay",
     "printing-foundation",
     "printing-printservice",
     "server-media-foundation",
-    "internet-explorer-optional-amd64",
     "microsoft-windows-defender",
-    "smb1protocol-server",
-    "windowsidentityfoundation",
-    "workfolders-client-server",
 };
 
 bool IsAppCore(const std::string& stem) {
