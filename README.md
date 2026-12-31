@@ -1,8 +1,13 @@
-```
-[I     Windows Image Debloater
-  CO   Download, Debloat, Deploy
-    N] Version 1.2
-```
+<table>
+  <tr>
+    <td><img src="assets/winter.png" width="96" alt="WINTER"></td>
+    <td>
+      <strong>Windows Image Debloater</strong><br>
+      Download, Debloat, Deploy<br>
+      Version 1.2
+    </td>
+  </tr>
+</table>
 
 A single self-contained Windows executable. No installer, no .NET, no runtime to
 download. Drop it anywhere and run it; everything it caches lives in
