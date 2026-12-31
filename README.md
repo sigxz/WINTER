@@ -4,7 +4,7 @@
     <td>
       <strong>Windows Image Debloater</strong><br>
       Download, Debloat, Deploy<br>
-      Version 1.3
+      Version 1.2
     </td>
   </tr>
 </table>
