@@ -1024,19 +1024,9 @@ const wchar_t* const kOobeUpdaters[] = {
     L"Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Orchestrator\\UScheduler\\CrossDeviceUpdate",
 };
 
-// Accessibility tools register themselves here so the Ease of Access centre
-// and OOBE can find them. The launchers are stripped from the image; dropping
-// the registrations too keeps the disabled tools out of those lists.
-const wchar_t* const kAccessibilityKeys[] = {
-    L"Microsoft\\Windows NT\\CurrentVersion\\Accessibility\\ATs\\LiveCaptions",
-    L"Microsoft\\Windows NT\\CurrentVersion\\Accessibility\\ATs\\magnifierpane",
-    L"Microsoft\\Windows NT\\CurrentVersion\\Accessibility\\ATs\\Narrator",
-    L"Microsoft\\Windows NT\\CurrentVersion\\Accessibility\\ATs\\VoiceAccess",
-};
-
 // Deletes one key if the image carries it. A missing key is fine: older builds
-// do not ship every updater or registration, and the CurrentVersion copy only
-// exists on an image that has already booted once.
+// do not ship every updater, and the CurrentVersion copy only exists on an
+// image that has already booted once.
 bool RemoveKeyIfPresent(const std::wstring& root, const std::wstring& subKey,
                         const wchar_t* what) {
     const std::wstring key = root + L"\\" + subKey;
@@ -1263,9 +1253,6 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                 // devices updater entries so Setup has nothing to fetch.
                 for (const wchar_t* updater : kOobeUpdaters) {
                     if (!RemoveKeyIfPresent(root, updater, L"OOBE app updater")) ++bad;
-                }
-                for (const wchar_t* registration : kAccessibilityKeys) {
-                    if (!RemoveKeyIfPresent(root, registration, L"accessibility registration")) ++bad;
                 }
                 return bad;
             },
