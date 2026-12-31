@@ -1,12 +1,8 @@
-<p align="center">
-<img src="assets/winter.png" width="128" alt="WINTER">
-</p>
-
-<p align="center">
-<strong>Windows Image Debloater</strong><br>
-Download, Debloat, Deploy<br>
-Version 1.2
-</p>
+```
+[I     Windows Image Debloater
+  CO   Download, Debloat, Deploy
+    N] Version 1.2
+```
 
 A single self-contained Windows executable. No installer, no .NET, no runtime to
 download. Drop it anywhere and run it; everything it caches lives in
@@ -20,12 +16,13 @@ asked for.
 | # | Entry | What it does |
 |---|-------|--------------|
 | 1 | Download Windows ISO | Fetches a UUP set and builds a bootable ISO |
-| 2 | Mount / unmount image | Servicing mount from `.wim`, `.esd`, `.swm` or `.iso` |
-| 3 | Debloat image | Apps, Packages, Features, four tiers each |
-| 4 | Write bootable USB | Setup media from an ISO, image from the live mount |
-| 5 | Build ISO | Captures the live mount into a finished ISO |
-| 6 | Credits | People and components |
-| 7 | Clear workspace | Wipes caches and logs, refuses while mounted |
+| 2 | Mount image | Servicing mount from `.wim`, `.esd`, `.swm` or `.iso` |
+| 3 | Debloat image | Apps, Packages, Features, four tiers each (needs a mounted image) |
+| 4 | Write bootable USB | Setup media from an ISO, image from the live mount (needs a mounted image) |
+| 5 | Build ISO | Captures the live mount into a finished ISO (needs a mounted image) |
+| 6 | Clear workspace | Wipes caches and logs; shows **Unmount and clear workspace** while mounted |
+| 7 | Credits | People and components |
+| 0 | Exit | Leaves WINTER |
 
 The order is the real flow: download, mount, debloat, deploy.
 
