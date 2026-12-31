@@ -1159,8 +1159,12 @@ std::wstring DeprovisionedKeyName(const std::wstring& packageName) {
 // own: they are Application entries inside MicrosoftWindows.Client.CBS, a core
 // system package that cannot be removed. An offline image has no
 // StateRepository database yet, so the manifest is what Setup reads when it
-// builds the Start menu. Marking just those two entries AppListEntry="none"
-// hides them while the package and every other Client.CBS host keep working.
+// builds the Start menu. Setting AppListEntry="none" on the uap:VisualElements
+// of just those two entries hides them while the package and every other
+// Client.CBS host keep working. The attribute belongs on uap:VisualElements;
+// putting it on <Application> makes the manifest fail schema validation and
+// stops the whole package (including SearchHost and DesktopSpotlight) from
+// registering at logon.
 const char* const kClientCbsStartIds[] = {
     "WebExperienceHost",
     "WindowsBackup",
@@ -1286,11 +1290,14 @@ bool WriteProtectedFile(const std::wstring& path, const std::string& data) {
     return wrote && restored;
 }
 
-// Returns true when at least one target Application element changed. `found`
-// counts the target elements present, patched or already carrying the value.
+// Returns true when at least one target Application's VisualElements changed.
+// `found` counts the target Application elements present. The schema allows
+// AppListEntry only on the uap:VisualElements child, not on <Application>.
 bool PatchManifestEntries(std::string& xml, size_t& found) {
     found = 0;
     bool changed = false;
+    static const std::string kNone = "AppListEntry=\"none\"";
+    static const std::string kVisual = "<uap:VisualElements";
     size_t pos = 0;
     while (pos < xml.size()) {
         const size_t start = xml.find("<Application ", pos);
@@ -1298,7 +1305,7 @@ bool PatchManifestEntries(std::string& xml, size_t& found) {
         const size_t end = xml.find('>', start);
         if (end == std::string::npos) break;
 
-        const std::string tag = xml.substr(start, end - start + 1);
+        std::string tag = xml.substr(start, end - start + 1);
         bool target = false;
         for (const char* id : kClientCbsStartIds) {
             const std::string needle = std::string(" Id=\"") + id + "\"";
@@ -1313,30 +1320,63 @@ bool PatchManifestEntries(std::string& xml, size_t& found) {
         }
 
         ++found;
-        static const std::string kNone = "AppListEntry=\"none\"";
-        const size_t attr = tag.find("AppListEntry=");
-        if (attr != std::string::npos) {
-            const size_t q1 = tag.find('"', attr);
+
+        // Older builds of this program wrote AppListEntry on <Application>,
+        // which the schema rejects. Drop that stray copy so a re-run repairs an
+        // already patched image instead of leaving it invalid.
+        const size_t appAttr = tag.find("AppListEntry=");
+        if (appAttr != std::string::npos) {
+            size_t attrStart = appAttr;
+            while (attrStart > 0 && (tag[attrStart - 1] == ' ' || tag[attrStart - 1] == '\t')) {
+                --attrStart;
+            }
+            const size_t q1 = tag.find('"', appAttr);
             const size_t q2 = q1 == std::string::npos ? std::string::npos : tag.find('"', q1 + 1);
             if (q1 != std::string::npos && q2 != std::string::npos) {
-                if (tag.substr(attr, q2 - attr + 1) != kNone) {
-                    xml.replace(start + attr, q2 - attr + 1, kNone);
+                tag.erase(attrStart, q2 - attrStart + 1);
+                xml.replace(start, end - start + 1, tag);
+                changed = true;
+            }
+        }
+        const size_t appEnd = start + tag.size() - 1;
+        const size_t appClose = xml.find("</Application>", appEnd + 1);
+        const size_t visual = xml.find(kVisual, appEnd + 1);
+        if (visual == std::string::npos ||
+            (appClose != std::string::npos && visual > appClose)) {
+            pos = appEnd + 1;
+            continue;
+        }
+        const size_t visualEnd = xml.find('>', visual);
+        if (visualEnd == std::string::npos) {
+            pos = appEnd + 1;
+            continue;
+        }
+
+        std::string vtag = xml.substr(visual, visualEnd - visual + 1);
+        const size_t attr = vtag.find("AppListEntry=");
+        if (attr != std::string::npos) {
+            const size_t q1 = vtag.find('"', attr);
+            const size_t q2 = q1 == std::string::npos ? std::string::npos : vtag.find('"', q1 + 1);
+            if (q1 != std::string::npos && q2 != std::string::npos) {
+                if (vtag.substr(attr, q2 - attr + 1) != kNone) {
+                    vtag.replace(attr, q2 - attr + 1, kNone);
+                    xml.replace(visual, visualEnd - visual + 1, vtag);
                     changed = true;
                 }
-                const size_t tagEnd = xml.find('>', start + attr);
-                pos = tagEnd == std::string::npos ? xml.size() : tagEnd + 1;
+                pos = visual + vtag.size();
                 continue;
             }
         } else {
             // Keep the attribute inside the opening tag, before '/>' or '>'.
-            size_t insertAt = end;
-            if (insertAt > start && xml[insertAt - 1] == '/') --insertAt;
-            xml.insert(insertAt, " " + kNone);
+            size_t insertAt = vtag.size() - 1;
+            if (insertAt > 0 && vtag[insertAt - 1] == '/') --insertAt;
+            vtag.insert(insertAt, " " + kNone);
+            xml.replace(visual, visualEnd - visual + 1, vtag);
             changed = true;
-            pos = insertAt + kNone.size() + 2;
+            pos = visual + vtag.size();
             continue;
         }
-        pos = end + 1;
+        pos = visualEnd + 1;
     }
     return changed;
 }
@@ -1613,8 +1653,8 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
     }
 
     // The offline image has no StateRepository database yet, so Setup builds
-    // the Start menu from the package manifests. Mark the two Client.CBS hosts
-    // hidden there and the first boot registers them with AppListEntry=1.
+    // the Start menu from the package manifests. Hide the two Client.CBS hosts
+    // there so the first boot registers the package with them left off Start.
     bool cbsPresent = false;
     const bool cbsOk = PatchClientCbsStartEntries(mountDir, cbsPresent);
     if (cbsPresent) {
