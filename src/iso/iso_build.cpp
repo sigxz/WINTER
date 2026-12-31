@@ -376,12 +376,19 @@ bool StripImagePaths(const std::wstring& imageFile, const std::vector<std::wstri
         const proc::Result found = proc::Run(wimlib, present, std::wstring(), true);
         if (found.exitCode != 0) continue;  // not in this image: nothing to remove
 
-        std::wstring command = L"--command=delete --recursive /";
         std::wstring slashed = path;
         for (wchar_t& c : slashed) {
             if (c == L'\\') c = L'/';
         }
+        // wimlib parses the update command on whitespace. A path with spaces
+        // (the Start Menu shortcuts) has to be quoted, or wimlib reads the rest
+        // of the path as extra arguments and the delete fails.
+        std::wstring command = L"--command=delete --recursive ";
+        const bool quoted = slashed.find_first_of(L" \t") != std::wstring::npos;
+        if (quoted) command += L'"';
+        command += L'/';
         command += slashed;
+        if (quoted) command += L'"';
 
         const std::vector<std::wstring> args = {L"update", imageFile, command, L"--check"};
         const proc::Result result = proc::Run(wimlib, args, std::wstring(), true);
