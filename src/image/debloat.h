@@ -91,7 +91,10 @@ inline constexpr const wchar_t* kStripLabel = L"app leftovers and extras";
 // the image, the Client.CBS manifest entries for Get Started and Windows Backup
 // are marked hidden so neither host appears in the Start menu, and Xbox mode,
 // Game Bar, Game DVR and Game Mode are disabled by policy and per-profile
-// registry values. The old policies that hid Windows Spotlight are deleted
+// registry values. Start menu recommendations, optimizations for windowed
+// games, notifications and AutoPlay are turned off with their per-profile
+// Settings values, and Bluetooth is disabled by default through the supported
+// Connectivity policy. The old policies that hid Windows Spotlight are deleted
 // rather than written. Written into the mounted image so the stick carries
 // them before Setup ever runs.
 bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& applied,

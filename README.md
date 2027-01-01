@@ -70,12 +70,24 @@ image. The inbox accessibility tools (Live Captions, Magnifier, Narrator and
 Voice Access) are stripped from the image, Get Started and desktop stickers are
 turned off, and Family Safety and Mobile devices are in the safe-bloat list.
 Get Started and Windows Backup are hidden from the Start menu through their
-Client.CBS manifest entries instead of removing the core package, and Xbox mode,
-Game Bar and Game Mode are disabled by policy and per-profile registry values.
-Windows Spotlight stays available in Personalization: the policies that hid it
-are no longer written and are removed from images that carry them. The Wi-Fi,
-Ethernet and wireless packages are ordinary debloat items, so a user can remove
-them at any tier that reaches them.
+Client.CBS manifest entries instead of removing the core package, Start menu
+recommendations and account notifications are turned off per profile so online
+promoted apps do not fill the menu, and Xbox mode, Game Bar and Game Mode are
+disabled by policy and per-profile registry values. Each profile also gets
+optimizations for windowed games and notifications turned off, AutoPlay turned
+off, and Bluetooth disabled by default through the supported Connectivity
+policy. Windows Spotlight stays available in Personalization: the policies that
+hid it are no longer written and are removed from images that carry them. The
+Wi-Fi, Ethernet and wireless packages are ordinary debloat items, so a user can
+remove them at any tier that reaches them.
+
+## Windows Update
+
+WINTER does not force Windows Update installs or disable Windows Update
+services or policies. Updates that stage during Setup or servicing finish only
+after a restart; there is no supported way to force those updates to complete
+without one, so WINTER leaves Windows Update to Windows and reports this
+limitation rather than promising a rebootless install.
 
 ## Write USB
 

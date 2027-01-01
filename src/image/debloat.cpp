@@ -1019,6 +1019,49 @@ const RegValue kStorePolicy[] = {
     {L"AutoDownload", L"REG_DWORD", L"2"},
 };
 
+// Start menu recommendations. These are the per-profile Settings switches that
+// keep Windows from filling Recommended with promoted apps and suggestions
+// once the machine reaches the internet. They do not hide the user's own
+// pinned or recent items the way the HideRecommendedSection policy would.
+const RegValue kStartRecommendations[] = {
+    {L"Start_IrisRecommendations", L"REG_DWORD", L"0"},
+    {L"Start_IrisRecommendationsWithAds", L"REG_DWORD", L"0"},
+    {L"Start_RecoPersonalizedSites", L"REG_DWORD", L"0"},
+    {L"Start_AccountNotifications", L"REG_DWORD", L"0"},
+};
+
+// Settings > Gaming > Optimizations for windowed games. Per-profile and plain
+// Settings-equivalent, so the user can turn it back on later.
+const RegValue kWindowedGames[] = {
+    {L"SwapEffectUpgradeEnable", L"REG_DWORD", L"0"},
+};
+
+// Settings > System > Notifications. The notification controller reads its
+// global switch from the user's Notifications\Settings key, while older
+// components still read ToastEnabled from PushNotifications. Both are plain
+// user settings, not policies.
+const RegValue kPushNotifications[] = {
+    {L"ToastEnabled", L"REG_DWORD", L"0"},
+};
+
+const RegValue kNotificationSettings[] = {
+    {L"NOC_GLOBAL_SETTING_TOASTS_ENABLED", L"REG_DWORD", L"0"},
+};
+
+// Settings > Bluetooth & devices > AutoPlay: "Use AutoPlay for all media and
+// devices" off. User-scoped and reversible.
+const RegValue kAutoplayUser[] = {
+    {L"DisableAutoplay", L"REG_DWORD", L"1"},
+};
+
+// Bluetooth has no profile-scoped offline switch: the radio state lives in the
+// per-device Enum key, which does not exist until the hardware is enumerated.
+// The PolicyManager Connectivity policy is the supported offline switch; it is
+// applied at boot by Policy Manager, so Bluetooth starts off on first boot.
+const RegValue kAllowBluetoothPolicy[] = {
+    {L"AllowBluetooth", L"REG_DWORD", L"0"},
+};
+
 // Windows Update's OOBE expedited app updaters. Setup runs these before the
 // first sign-in and before the consumer-feature switches are honoured, and they
 // fetch apps straight from Windows Update even when the image does not carry
@@ -1569,6 +1612,21 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                 for (const wchar_t* updater : kOobeUpdaters) {
                     if (!RemoveKeyIfPresent(root, updater, L"OOBE app updater")) ++bad;
                 }
+                // Bluetooth off by default. The radio state itself has no
+                // offline per-profile switch, so write the supported
+                // Connectivity policy: the schema default and the enforced
+                // device value Policy Manager applies at boot.
+                bad += WriteValues(root,
+                                   L"Microsoft\\PolicyManager\\default\\Connectivity\\"
+                                   L"AllowBluetooth",
+                                   kPolicyZero, sizeof(kPolicyZero) / sizeof(kPolicyZero[0]),
+                                   L"Bluetooth policy");
+                bad += WriteValues(root,
+                                   L"Microsoft\\PolicyManager\\current\\device\\Connectivity",
+                                   kAllowBluetoothPolicy,
+                                   sizeof(kAllowBluetoothPolicy) /
+                                       sizeof(kAllowBluetoothPolicy[0]),
+                                   L"Bluetooth policy");
                 return bad;
             },
             any);
@@ -1645,6 +1703,39 @@ bool BlockAppStaging(const std::wstring& mountDir, std::vector<std::wstring>& ap
                 bad += WriteValues(root, L"Software\\Microsoft\\GameBar", kGameBarUser,
                                    sizeof(kGameBarUser) / sizeof(kGameBarUser[0]),
                                    L"Game Bar");
+                // Start menu recommendations, windowed-game optimizations,
+                // notifications and AutoPlay are all per-profile Settings
+                // values, so every profile hive gets them.
+                bad += WriteValues(root,
+                                   L"Software\\Microsoft\\Windows\\CurrentVersion\\"
+                                   L"Explorer\\Advanced",
+                                   kStartRecommendations,
+                                   sizeof(kStartRecommendations) /
+                                       sizeof(kStartRecommendations[0]),
+                                   L"Start recommendations");
+                bad += WriteValues(root, L"Software\\Microsoft\\DirectX\\GraphicsSettings",
+                                   kWindowedGames,
+                                   sizeof(kWindowedGames) / sizeof(kWindowedGames[0]),
+                                   L"windowed game optimizations");
+                bad += WriteValues(root,
+                                   L"Software\\Microsoft\\Windows\\CurrentVersion\\"
+                                   L"PushNotifications",
+                                   kPushNotifications,
+                                   sizeof(kPushNotifications) / sizeof(kPushNotifications[0]),
+                                   L"notifications");
+                bad += WriteValues(root,
+                                   L"Software\\Microsoft\\Windows\\CurrentVersion\\"
+                                   L"Notifications\\Settings",
+                                   kNotificationSettings,
+                                   sizeof(kNotificationSettings) /
+                                       sizeof(kNotificationSettings[0]),
+                                   L"notifications");
+                bad += WriteValues(root,
+                                   L"Software\\Microsoft\\Windows\\CurrentVersion\\"
+                                   L"Explorer\\AutoplayHandlers",
+                                   kAutoplayUser,
+                                   sizeof(kAutoplayUser) / sizeof(kAutoplayUser[0]),
+                                   L"AutoPlay");
                 return bad;
             },
             changed);
