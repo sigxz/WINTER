@@ -15,7 +15,7 @@ namespace winter::debloat {
 
 enum class Category { Apps, Packages, Features };
 
-// 1 = safe bloat, 2 = everything but security, 3 = everything but the core,
+// 1 = safe bloat, 2 = everything but core and security, 3 = everything but the core,
 // 4 = custom / everything.
 // `Keep` is the removal ladder, not a display order: every tier is a strictly
 // wider net than the one before it, so a user who asked for more is never

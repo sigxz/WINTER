@@ -401,7 +401,7 @@ const wchar_t* TierDetail(Category category, Tier tier) {
                 case Tier::One:
                     return L"Games, feeds, trials and feedback tools. The shell stays.";
                 case Tier::Two:
-                    return L"Every app except the security ones. Store and Notepad go too.";
+                    return L"Every app in the image except core, security and App Installer.";
                 case Tier::Three:
                     return L"Every app except the bare shell and runtimes Windows needs to boot.";
                 case Tier::Four:
@@ -413,7 +413,7 @@ const wchar_t* TierDetail(Category category, Tier tier) {
                 case Tier::One:
                     return L"Legacy and optional payload only: IE, Media Player, XPS.";
                 case Tier::Two:
-                    return L"Every package DISM allows, apart from servicing, security and language.";
+                    return L"Every package DISM allows, apart from core, security and release identity; language and servicing packages are included.";
                 case Tier::Three:
                     return L"Every package DISM allows, apart from the bare core Windows needs to boot.";
                 case Tier::Four:

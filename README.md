@@ -55,7 +55,7 @@ Works on the image you already mounted, never a hidden second one.
 | Tier | Scope |
 |------|-------|
 | 1 Safe | Legacy and optional payload only |
-| 2 No security | Everything removable except servicing, security, language |
+| 2 No security | Everything removable except core, security and release identity; language and servicing packages are included |
 | 3 Everything | Everything removable except the bare bootable core |
 | 4 Custom | Your own pick |
 
