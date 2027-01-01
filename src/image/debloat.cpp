@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 
 #include "core/fs.h"
 #include "core/log.h"
@@ -252,6 +253,27 @@ const char* const kCorePackages[] = {
     "microsoft-windows-securestartup",
 };
 
+// Release identity: the update that turns the 26100 base into the release the
+// image advertises (26H2), plus the version data it owns. Removing any of these
+// leaves DisplayVersion at 26H2 in the image file, then CBS startup processing
+// stages them away on first boot and the installed system falls back to 24H2.
+// The update package itself is named only Package_for_KB<number>, so the owner
+// is found from the version packages in the mounted image's CBS registry.
+const char* const kReleaseIdentityMarkers[] = {
+    "version-enablement",
+    "version-ekb",
+    "-ekb-",
+    "displayversion-",
+    "activeconfig-",
+    "layer-data-versioninfo",
+};
+
+bool IsReleaseIdentityName(const std::string& name) {
+    return AnyContains(name, kReleaseIdentityMarkers);
+}
+
+std::set<std::string> ReleaseIdentityPackages(const std::wstring& mountDir);
+
 // Security and servicing: tier 2 keeps these, tier 1 keeps them too because
 // removing them either breaks updates or weakens the image.
 const char* const kSecurityPackages[] = {
@@ -447,6 +469,14 @@ bool Inventory(Category category, const std::wstring& mountDir, std::vector<Item
         return false;
     }
 
+    // CBS stores the release identity packages as children of an update
+    // package whose own name does not identify it. Read the mount's registry
+    // before classifying packages so both the identity packages and their
+    // top-level owner are treated as core.
+    const std::set<std::string> releaseIdentity =
+        category == Category::Packages ? ReleaseIdentityPackages(mountDir)
+                                       : std::set<std::string>();
+
     // /Format:List emits one "Key : Value" pair per line and a blank line between
     // records, which is enough to rebuild each record without depending on the
     // table formatter's column widths.
@@ -493,7 +523,9 @@ bool Inventory(Category category, const std::wstring& mountDir, std::vector<Item
 
                     const bool foundational = Contains(note, "Foundational") ||
                                               Contains(note, "Language Pack");
-                    item.core = foundational || AnyBegins(name, kCorePackages);
+                    const bool release = IsReleaseIdentityName(name) ||
+                                         releaseIdentity.count(Lower(name)) != 0;
+                    item.core = foundational || release || AnyBegins(name, kCorePackages);
                     item.security = AnyContains(name, kSecurityPackages);
                     item.safeBloat = AnyBegins(name, kSafeBloatPackages);
 
@@ -746,6 +778,7 @@ proc::Result RunReg(const std::vector<std::wstring>& args) {
 const wchar_t* const kTransientRoots[] = {
     L"HKLM\\WINTER_STAGING_SW", L"HKLM\\WINTER_STAGING_USER", L"HKLM\\WINT_SW",
     L"HKLM\\WINT_USR",          L"HKU\\WINTER_STAGING_SW",    L"HKU\\WINTER_STAGING_USER",
+    L"HKLM\\WINT_IDENTITY",
 };
 
 void DetachStrayHives() {
@@ -755,6 +788,75 @@ void DetachStrayHives() {
         }
     }
 }
+
+namespace {
+
+// Walks every version identity package in the mounted image's CBS registry
+// through its Owners chain and returns the package names, lowercased. Wrappers
+// and the top-level KB package are included, so a tier cannot remove the
+// enablement update indirectly through the package DISM lists for it.
+std::set<std::string> ReleaseIdentityPackages(const std::wstring& mountDir) {
+    std::set<std::string> protectedNames;
+    const std::wstring software = mountDir + L"\\Windows\\System32\\config\\SOFTWARE";
+    if (!fs::FileExists(software)) return protectedNames;
+
+    const std::wstring root = L"HKLM\\WINT_IDENTITY";
+    DetachStrayHives();
+    (void)RunReg({L"unload", root});
+    if (RunReg({L"load", root, software}).exitCode != 0) return protectedNames;
+
+    const std::wstring packagesPath =
+        L"WINT_IDENTITY\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
+    HKEY packages = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, packagesPath.c_str(), 0, KEY_READ, &packages) ==
+        ERROR_SUCCESS) {
+        std::vector<std::wstring> stack;
+        for (DWORD index = 0;; ++index) {
+            wchar_t name[512] = {};
+            DWORD length = 511;
+            const LONG rc = RegEnumKeyExW(packages, index, name, &length, nullptr, nullptr,
+                                          nullptr, nullptr);
+            if (rc == ERROR_NO_MORE_ITEMS) break;
+            if (rc != ERROR_SUCCESS) break;
+            if (IsReleaseIdentityName(text::Narrow(name))) stack.push_back(name);
+        }
+
+        std::set<std::string> visited;
+        while (!stack.empty()) {
+            const std::wstring current = stack.back();
+            stack.pop_back();
+            const std::string lower = Lower(text::Narrow(current));
+            if (!visited.insert(lower).second) continue;
+            protectedNames.insert(lower);
+
+            HKEY owners = nullptr;
+            const std::wstring ownersPath = current + L"\\Owners";
+            if (RegOpenKeyExW(packages, ownersPath.c_str(), 0, KEY_READ, &owners) !=
+                ERROR_SUCCESS) {
+                continue;
+            }
+            for (DWORD index = 0;; ++index) {
+                wchar_t owner[512] = {};
+                DWORD length = 511;
+                const LONG rc = RegEnumValueW(owners, index, owner, &length, nullptr, nullptr,
+                                              nullptr, nullptr);
+                if (rc == ERROR_NO_MORE_ITEMS) break;
+                if (rc != ERROR_SUCCESS) break;
+                if (length == 0) continue;
+                stack.emplace_back(owner, length);
+            }
+            RegCloseKey(owners);
+        }
+        RegCloseKey(packages);
+        log::Info(text::Format(L"debloat: release identity packages = %d",
+                               (int)protectedNames.size()));
+    }
+
+    (void)RunReg({L"unload", root});
+    return protectedNames;
+}
+
+}  // namespace
 
 // ------------------------------ release tag -----------------------------
 

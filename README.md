@@ -60,7 +60,11 @@ Works on the image you already mounted, never a hidden second one.
 | 4 Custom | Your own pick |
 
 Every item gets its own log line with an exit code. A package the image does not
-carry (`0x800f0805`) is reported and skipped, not fatal to the run.
+carry (`0x800f0805`) is reported and skipped, not fatal to the run. The release
+identity and enablement packages (the update that turns the 26100 base into
+26H2 and the version data it owns) are treated as core: no tier removes them,
+because the installed system would fall back to the base release on first boot
+while the image file still claimed to be 26H2.
 
 A debloated image also stops apps from installing themselves after Setup: the
 consumer app-staging switches are written into the machine and every profile
